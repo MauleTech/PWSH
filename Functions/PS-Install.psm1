@@ -523,7 +523,7 @@ Function Install-ScreenConnect {
 
 		# Direct URL to the ScreenConnect MSI
 		$InstallURL = 'https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi'
-		$InstallHash = 'B681C26C3CFB8764C2F061AECB4FD46428A83994A026F78D4D679B2585B5088A'
+		$InstallHash = 'E4B9B332772BE2799EF131A655F7BED59E8C708D3895D096CEF06548529E882D'
 
 		Try {
 			# Download the installer using Get-FileDownload from MauleTech/PWSH

@@ -289,7 +289,7 @@ if (`$PendingReboot -and `$CountValue -lt `$MaxResuspensions) {
         Write-Host "BitLocker suspended. Scheduled task created to resume after all reboots complete."
 
         } catch {
-            # Any failure after Suspend-BitLocker (registry, ACL, script write, task registration) — roll back
+            # Any failure after Suspend-BitLocker (registry, ACL, script write, task registration) - roll back
             Write-Warning "Failed to set up BitLocker resume task: $_"
             Write-Warning "Rolling back BitLocker suspension and aborting restart."
             try {

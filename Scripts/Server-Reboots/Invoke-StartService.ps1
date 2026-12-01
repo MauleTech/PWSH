@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Invoke-StartService - Start all essential services that are not running.
 .DESCRIPTION

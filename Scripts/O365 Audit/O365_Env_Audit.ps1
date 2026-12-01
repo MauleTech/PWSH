@@ -108,19 +108,19 @@ Function O365Audit {
 	Audit what is set/not set
 	On Demand Audits
 	Audit to Reports/Dashboard
-	Script Location – Knowledgebase
+	Script Location - Knowledgebase
 	IT Glue Document
 	Git Hub script locations
 	Settings we want to set O365
 	Standards
-+	Enable Audit Logs – set 365 days - https://o365reports.com/2020/01/21/enable-mailbox-auditing-in-office-365-powershell/#Enable-Mailbox-Auditing-by-Default
++	Enable Audit Logs - set 365 days - https://o365reports.com/2020/01/21/enable-mailbox-auditing-in-office-365-powershell/#Enable-Mailbox-Auditing-by-Default
 	MFA Confirmation
 	Block Basic Auth
 	Deleted Items Retention to max (30 day)
 	Disables all shared mailbox sign-in?
 	Alerting and Reporting
 	Periodic confirmation that standards stay set
-	Logins – Foreign Country, Excessive Failure
+	Logins - Foreign Country, Excessive Failure
 	Forward to External Addresses
 	Deleted item deletion
 	Auto-move/delete rules
@@ -138,7 +138,7 @@ $OrgConfig = Get-OrganizationConfig
 $OrgName = $OrgConfig.DisplayName
 
 Function O365-AuditSettings {
-	Write-Host "Enable Audit Logs – set 365 days"
+	Write-Host "Enable Audit Logs - set 365 days"
 	Write-Host "Checking Mailbox Audit Settings"
 	$OrgAuditDisabled = $OrgConfig.AuditDisabled
 	$MailboxesAuditBypassed = Get-MailboxAuditBypassAssociation -ResultSize Unlimited | Select Identity,WhenCreated,AuditBypassEnabled | Where {$_.AuditBypassEnabled -eq $True}
@@ -166,10 +166,10 @@ Function O365-AuditSettings {
 			}
 			Until ($Answer -match 'y' -or $Answer -match 'n')
 			If ($Answer -match 'y') {
-				Write-Host "[GOOD] Enabling auditing on all of these accounts with the command: Set-MailboxAuditBypassAssociation –Identity <Identity> -AuditBypassEnabled $false"
-				$MailboxesAuditBypassed | ForEach-Object {Set-MailboxAuditBypassAssociation –Identity $_.Identity -AuditBypassEnabled $false}
+				Write-Host "[GOOD] Enabling auditing on all of these accounts with the command: Set-MailboxAuditBypassAssociation -Identity <Identity> -AuditBypassEnabled $false"
+				$MailboxesAuditBypassed | ForEach-Object {Set-MailboxAuditBypassAssociation -Identity $_.Identity -AuditBypassEnabled $false}
 			} Else {
-				Write-Host "[INFORM] If you wish to enable auditing on any of these accounts, use the command:`n`tSet-MailboxAuditBypassAssociation –Identity <Identity> -AuditBypassEnabled $false"
+				Write-Host "[INFORM] If you wish to enable auditing on any of these accounts, use the command:`n`tSet-MailboxAuditBypassAssociation -Identity <Identity> -AuditBypassEnabled $false"
 			}
 		} Else {
 			Write-Host "[GOOD] No users have a bypass enabled."
@@ -187,10 +187,10 @@ Function O365-AuditSettings {
 		}
 		Until ($Answer -match 'y' -or $Answer -match 'n')
 		If ($Answer -match 'y') {
-			Write-Host "[GOOD] Extending the audit age limit to 365 days on all of these accounts with the command:`n`tSet-Mailbox –Identity <Identity> –AuditLogAgeLimit 365"
-			$ShortAuditAgeMailboxes | ForEach-Object {Set-Mailbox –Identity $_.Identity –AuditLogAgeLimit 365}#;$newMailbox = Get-Mailbox -Identity "$_.Identity" | Select Identity,AuditEnabled,AuditLogAgeLimit; Write-Host "$($newMailbox.Identity) has now been set to an age limit of $(($newMailbox.AuditLogAgeLimit).Split(".")[0]) days"; $newMailbox = $Null}
+			Write-Host "[GOOD] Extending the audit age limit to 365 days on all of these accounts with the command:`n`tSet-Mailbox -Identity <Identity> -AuditLogAgeLimit 365"
+			$ShortAuditAgeMailboxes | ForEach-Object {Set-Mailbox -Identity $_.Identity -AuditLogAgeLimit 365}#;$newMailbox = Get-Mailbox -Identity "$_.Identity" | Select Identity,AuditEnabled,AuditLogAgeLimit; Write-Host "$($newMailbox.Identity) has now been set to an age limit of $(($newMailbox.AuditLogAgeLimit).Split(".")[0]) days"; $newMailbox = $Null}
 		} Else {
-			Write-Host "[INFORM] If you wish to Extend the audit age limit to 365 days on any of these accounts with the command:`n`tSet-Mailbox –Identity <Identity> –AuditLogAgeLimit 365"
+			Write-Host "[INFORM] If you wish to Extend the audit age limit to 365 days on any of these accounts with the command:`n`tSet-Mailbox -Identity <Identity> -AuditLogAgeLimit 365"
 		}
 	} ELSE {
 		Write-Host "[GOOD] There are no mailboxes with an audit age limit less then 1 year"
@@ -241,7 +241,7 @@ Function O365-BasicAuth {
 			Write-Host "[GOOD] Creating an org wide Authentication policy."
 			New-AuthenticationPolicy -Name "Block Basic Auth"
 			Set-AuthenticationPolicy -Identity "Block Basic Auth" -AllowBasicAuthPop:$false -AllowBasicAuthImap:$false -AllowBasicAuthMapi:$false -AllowBasicAuthOfflineAddressBook:$false -AllowBasicAuthOutlookService:$false -AllowBasicAuthPowershell:$false -AllowBasicAuthReportingWebServices:$false -AllowBasicAuthRpc:$false -AllowBasicAuthSmtp:$false -AllowBasicAuthWebServices:$false
-			Set-OrganizationConfig -DefaultAuthenticationPolicy “Block Basic Auth”
+			Set-OrganizationConfig -DefaultAuthenticationPolicy "Block Basic Auth"
 			Write-Host "[INFORM] If you need to create an exception policy for some accounts: https://www.itpromentor.com/block-basic-auth/"
 		} Else {
 			Write-Host "[INFORM] If you wish to set up an org wide Authentication policy manually, check out these links:"

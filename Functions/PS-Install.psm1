@@ -100,109 +100,189 @@ function Install-ClaudeCode {
 	.SYNOPSIS
 		Installs Claude Code system-wide to $ITFolder\ClaudeCode.
 	.DESCRIPTION
-		Downloads and installs Claude Code for all users on the machine.
-		Requires Administrator privileges. Adds to system PATH.
-		Each user authenticates separately (credentials are per-user).
+		Installs Claude Code for all users on the machine:
+		1. Runs the official native installer (https://claude.ai/install.ps1), hash-checked by
+		   Invoke-ValidatedDownload, in a separate PowerShell process. The installer puts
+		   claude.exe in the current user's profile (%USERPROFILE%\.local\bin).
+		2. Checks that claude.exe has a valid Authenticode signature from "Anthropic, PBC".
+		3. Copies only claude.exe to $ITFolder\ClaudeCode. The folder is locked down so only
+		   Administrators and SYSTEM can change it; other users can read and run it. The copy
+		   is checked again after it lands.
+		4. Adds the folder to the system PATH, keeping existing %VARIABLE% entries intact.
+		5. Turns off the built-in background auto-updater for all users (see
+		   Set-ClaudeCodeAutoUpdate), so updates come from Update-ClaudeCode.
+		6. Removes the per-user copy the installer left in the current profile
+		   (see Remove-ClaudeCodeUserInstall).
+
+		The existing install is only replaced once the new claude.exe has passed the
+		signature check. Each user still signs in separately (credentials are per-user).
 	.PARAMETER Force
 		Reinstall even if already installed.
+	.PARAMETER Channel
+		Release channel: latest (every release as it ships) or stable (typically about a week
+		behind, skipping releases with major regressions). Defaults to the channel recorded by
+		the last install, or latest. Saved in channel.txt next to claude.exe so
+		Update-ClaudeCode and Get-ClaudeCodeStatus compare against the same channel.
 	.EXAMPLE
 		Install-ClaudeCode
 	.EXAMPLE
 		Install-ClaudeCode -Force
+	.EXAMPLE
+		Install-ClaudeCode -Channel stable
 	.NOTES
-		Requires: Administrator privileges, Windows 10/11, PowerShell 5.1+
+		Requires: Administrator privileges, Windows 10 1809+ or Server 2019+, PowerShell 5.1+
+		Reference: https://code.claude.com/docs/en/setup
+	.OUTPUTS
+		System.Boolean. $true if Claude Code is installed when the function finishes.
 	#>
 	[CmdletBinding()]
+	[OutputType([bool])]
 	param(
-		[switch]$Force
+		[switch]$Force,
+		[ValidateSet('latest', 'stable')]
+		[string]$Channel
 	)
 
-	# Paths
-	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
-	$ClaudeFolder = "$Global:ITFolder\ClaudeCode"
-	$ClaudeExe = "$ClaudeFolder\claude.exe"
-	$UserClaudeFolder = "$env:LOCALAPPDATA\Programs\claude-code"
-	$UserClaudeExe = "$env:LOCALAPPDATA\Microsoft\WindowsApps\claude.exe"
+	$Paths = Get-ClaudeCodePath
+	$ClaudeFolder = $Paths.ClaudeFolder
+	$ClaudeExe = $Paths.ClaudeExe
 
-	# Check admin
-	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-	$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-	if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+	if (-not (Test-IsAdmin)) {
 		Write-Host "[!] Administrator privileges required for system-wide install." -ForegroundColor Red
 		Write-Host "    Run PowerShell as Administrator and try again." -ForegroundColor Yellow
 		return $false
 	}
 
-	# Check existing
-	if ((Test-Path $ClaudeExe) -and -not $Force) {
+	if ((Test-Path -LiteralPath $ClaudeExe) -and -not $Force) {
 		Write-Host "[OK] Claude Code is already installed at $ClaudeFolder" -ForegroundColor Green
 		Write-Host "    Use -Force to reinstall, or run Start-ClaudeCode to launch." -ForegroundColor Yellow
 		return $true
 	}
 
-	# Enable TLS
-	try {
-		[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-	} catch {
-		[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+	# Channel: parameter, then the channel saved by the last install, then latest
+	if (-not $Channel) {
+		$Channel = (Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -SkipLatest).Channel
 	}
+
+	# Files in use cannot be replaced
+	$Running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$ClaudeFolder\*" })
+	if ($Running.Count -gt 0) {
+		Write-Host "[!] Claude Code is running from $ClaudeFolder (PID $($Running.Id -join ', '))." -ForegroundColor Red
+		Write-Host "    Close every Claude Code session on this machine and try again." -ForegroundColor Yellow
+		return $false
+	}
+
+	# Add TLS 1.2 (3072) to whatever protocols the session already allows
+	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]3072
 
 	Write-Host "`n=== Installing Claude Code System-Wide ===" -ForegroundColor Cyan
 	Write-Host "Install location: $ClaudeFolder" -ForegroundColor White
+	Write-Host "Release channel:  $Channel" -ForegroundColor White
 
+	$TempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-install-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
 	try {
 		Write-Host "`nStep 1: Running official installer..." -ForegroundColor Yellow
-		$script = Invoke-ValidatedDownload -Uri "https://claude.ai/install.ps1"
-		Invoke-Expression $script
-		Start-Sleep -Seconds 3
 
-		# Find installed location
-		$SourceFolder = $null
-		if (Test-Path $UserClaudeFolder) {
-			$SourceFolder = $UserClaudeFolder
-		} elseif (Test-Path "$env:USERPROFILE\.claude\local") {
-			$SourceFolder = "$env:USERPROFILE\.claude\local"
-		} else {
-			$found = Get-ChildItem -Path $env:LOCALAPPDATA -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-			if ($found) { $SourceFolder = $found.DirectoryName }
+		# Clear out any per-user copy first, so the copy found below is the one just installed
+		$null = Remove-ClaudeCodeUserInstall
+		if (Test-Path -LiteralPath $Paths.UserBinExe) {
+			throw "Could not remove the existing per-user copy at $($Paths.UserBinExe). Close any Claude Code session running from it and try again."
 		}
 
-		if (-not $SourceFolder) {
-			throw "Could not locate Claude Code installation files."
+		$null = Invoke-ValidatedDownload -Uri 'https://claude.ai/install.ps1' -OutFile $TempScript
+
+		# Run in a separate process so the installer's output and any "exit" in it cannot
+		# end this session or end up in this function's return value
+		$PSExe = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
+		& $PSExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $TempScript $Channel | Out-Host
+		Write-Verbose "Installer exit code: $LASTEXITCODE"
+
+		# The installer can report success without installing, so look for the file itself
+		$Candidates = @($Paths.UserBinExe, (Join-Path $Paths.LegacyUserFolder 'claude.exe'))
+		$SourceExe = $null
+		for ($i = 0; $i -lt 10 -and -not $SourceExe; $i++) {
+			$SourceExe = $Candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+			if (-not $SourceExe) { Start-Sleep -Seconds 1 }
 		}
+		if (-not $SourceExe) {
+			throw "Could not find claude.exe after running the installer. Looked in: $($Candidates -join ', ')"
+		}
+		Write-Host " [OK] Found at: $SourceExe" -ForegroundColor Green
 
-		Write-Host " [OK] Found at: $SourceFolder" -ForegroundColor Green
+		Write-Host "`nStep 2: Checking the digital signature..." -ForegroundColor Yellow
+		$Signature = Test-ClaudeCodeSignature -Path $SourceExe
+		if (-not $Signature.IsValid) { throw "Downloaded claude.exe failed the signature check: $($Signature.Reason)" }
+		Write-Host " [OK] Signed by Anthropic, PBC" -ForegroundColor Green
 
-		Write-Host "`nStep 2: Copying to system-wide location..." -ForegroundColor Yellow
-		if (Test-Path $ClaudeFolder) { Remove-Item -Path $ClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue }
-		New-Item -ItemType Directory -Path $ClaudeFolder -Force | Out-Null
-		Copy-Item -Path "$SourceFolder\*" -Destination $ClaudeFolder -Recurse -Force
+		Write-Host "`nStep 3: Copying to system-wide location..." -ForegroundColor Yellow
+		if (Test-Path -LiteralPath $ClaudeFolder) {
+			Remove-Item -LiteralPath $ClaudeFolder -Recurse -Force -ErrorAction Stop
+		}
+		New-Item -ItemType Directory -Path $ClaudeFolder -Force -ErrorAction Stop | Out-Null
+
+		# Lock the folder down before anything goes in it: Administrators and SYSTEM get full
+		# control, Users get read and execute, and nothing is inherited from $ITFolder (which
+		# may let standard users write). Files copied in afterwards inherit this.
+		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
+		$Acl.SetAccessRuleProtection($true, $false)
+		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+		$Propagate = [System.Security.AccessControl.PropagationFlags]::None
+		$Rules = @(
+			@('S-1-5-32-544', 'FullControl'),   # BUILTIN\Administrators
+			@('S-1-5-18', 'FullControl'),       # NT AUTHORITY\SYSTEM
+			@('S-1-5-32-545', 'ReadAndExecute') # BUILTIN\Users
+		)
+		foreach ($Rule in $Rules) {
+			$Sid = New-Object System.Security.Principal.SecurityIdentifier($Rule[0])
+			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Sid, $Rule[1], $Inherit, $Propagate, 'Allow')))
+		}
+		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+		Set-Acl -LiteralPath $ClaudeFolder -AclObject $Acl -ErrorAction Stop
+		Write-Host " [OK] Folder permissions restricted to Administrators and SYSTEM (Users: read/run)" -ForegroundColor Green
+
+		Copy-Item -LiteralPath $SourceExe -Destination $ClaudeExe -Force -ErrorAction Stop
+		Set-Content -LiteralPath $Paths.ChannelFile -Value $Channel -Encoding Ascii -ErrorAction Stop
+
+		# Check the copy that will actually run
+		$Signature = Test-ClaudeCodeSignature -Path $ClaudeExe
+		if (-not $Signature.IsValid) {
+			Remove-Item -LiteralPath $ClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue
+			throw "Installed claude.exe failed the signature check: $($Signature.Reason)"
+		}
 		Write-Host " [OK] Installed to $ClaudeFolder" -ForegroundColor Green
 
-		Write-Host "`nStep 3: Adding to system PATH..." -ForegroundColor Yellow
-		$currentPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-		if ($currentPath -notlike "*$ClaudeFolder*") {
-			$newPath = "$currentPath;$ClaudeFolder"
-			[Environment]::SetEnvironmentVariable("Path", $newPath, "Machine")
+		Write-Host "`nStep 4: Adding to system PATH..." -ForegroundColor Yellow
+		if (Add-PathEntry -Path $ClaudeFolder -Scope Machine) {
 			Write-Host " [OK] Added to system PATH" -ForegroundColor Green
 		} else {
 			Write-Host " [OK] Already in system PATH" -ForegroundColor Green
 		}
-		# Update current session
-		if ($env:Path -notlike "*$ClaudeFolder*") { $env:Path = "$env:Path;$ClaudeFolder" }
 
-		Write-Host "`nStep 4: Cleaning up user install..." -ForegroundColor Yellow
-		if (Test-Path $UserClaudeFolder) { Remove-Item -Path $UserClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue }
-		if (Test-Path $UserClaudeExe) { Remove-Item -Path $UserClaudeExe -Force -ErrorAction SilentlyContinue }
-		Write-Host " [OK] Cleaned up" -ForegroundColor Green
+		Write-Host "`nStep 5: Turning off the built-in auto-updater..." -ForegroundColor Yellow
+		if (Set-ClaudeCodeAutoUpdate -State Disabled) {
+			Write-Host " [OK] DISABLE_AUTOUPDATER set in $($Paths.ManagedSettingsFile)" -ForegroundColor Green
+		} else {
+			Write-Host " [!] Could not turn off the auto-updater. Users may get per-user copies in their profiles." -ForegroundColor Yellow
+		}
 
+		Write-Host "`nStep 6: Cleaning up user install..." -ForegroundColor Yellow
+		if (Remove-ClaudeCodeUserInstall) {
+			Write-Host " [OK] Cleaned up" -ForegroundColor Green
+		} else {
+			Write-Host " [!] Some per-user files could not be removed (see above)." -ForegroundColor Yellow
+		}
+
+		$Installed = (Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -SkipLatest).Current
 		Write-Host "`n=== Installation Complete ===" -ForegroundColor Green
+		if ($Installed) { Write-Host "Version: $Installed ($Channel channel)" -ForegroundColor Gray }
 		Write-Host "Run Start-ClaudeCode to launch." -ForegroundColor Cyan
 		return $true
 
 	} catch {
 		Write-Host "[!] Installation failed: $_" -ForegroundColor Red
 		return $false
+	} finally {
+		Remove-Item -LiteralPath $TempScript -Force -ErrorAction SilentlyContinue
 	}
 }
 

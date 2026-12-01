@@ -567,97 +567,272 @@ function Get-BitLockerKey {
 	#>
 }
 
+function Get-ClaudeCodePath {
+	<#
+	.SYNOPSIS
+		Returns the file and folder paths used by the Claude Code functions.
+	.DESCRIPTION
+		Defines in one place the locations used by Install-ClaudeCode, Update-ClaudeCode,
+		Start-ClaudeCode, Remove-ClaudeCode and Get-ClaudeCodeStatus:
+		- The system-wide install folder ($ITFolder\ClaudeCode), claude.exe in it, and
+		  channel.txt, which records the release channel chosen at install time.
+		- The machine-wide managed settings file (C:\Program Files\ClaudeCode\managed-settings.json).
+		- The per-user native install the official installer creates
+		  (%USERPROFILE%\.local\bin\claude.exe and %USERPROFILE%\.local\share\claude),
+		  plus older per-user install locations.
+		- The per-user configuration folder and credentials file. For the current user,
+		  CLAUDE_CONFIG_DIR is honored when it is set.
+	.PARAMETER UserProfilePath
+		Profile folder to build the per-user paths from. Defaults to the current user's
+		profile. Remove-ClaudeCode -AllUsers uses it to resolve paths for other profiles.
+	.EXAMPLE
+		Get-ClaudeCodePath
+	.EXAMPLE
+		(Get-ClaudeCodePath).ClaudeExe
+	.EXAMPLE
+		Get-ClaudeCodePath -UserProfilePath 'C:\Users\jsmith'
+	#>
+	[CmdletBinding()]
+	[OutputType([PSCustomObject])]
+	param(
+		[ValidateNotNullOrEmpty()]
+		[string]$UserProfilePath = $env:USERPROFILE
+	)
+
+	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
+	$ClaudeFolder = Join-Path $Global:ITFolder 'ClaudeCode'
+	$ManagedFolder = Join-Path $env:ProgramFiles 'ClaudeCode'
+	$DefaultConfigFolder = Join-Path $UserProfilePath '.claude'
+
+	# CLAUDE_CONFIG_DIR is an environment variable of the current session, so it only
+	# applies to the current user's own profile
+	$ConfigFolder = $DefaultConfigFolder
+	$IsCurrentUser = ($UserProfilePath.TrimEnd('\') -eq $env:USERPROFILE.TrimEnd('\'))
+	if ($IsCurrentUser -and $env:CLAUDE_CONFIG_DIR) { $ConfigFolder = $env:CLAUDE_CONFIG_DIR }
+
+	[PSCustomObject]@{
+		ClaudeFolder        = $ClaudeFolder
+		ClaudeExe           = Join-Path $ClaudeFolder 'claude.exe'
+		ChannelFile         = Join-Path $ClaudeFolder 'channel.txt'
+		ManagedSettingsDir  = $ManagedFolder
+		ManagedSettingsFile = Join-Path $ManagedFolder 'managed-settings.json'
+		UserBinFolder       = Join-Path $UserProfilePath '.local\bin'
+		UserBinExe          = Join-Path $UserProfilePath '.local\bin\claude.exe'
+		UserShareFolder     = Join-Path $UserProfilePath '.local\share\claude'
+		LegacyUserFolder    = Join-Path $UserProfilePath 'AppData\Local\Programs\claude-code'
+		LegacyUserExe       = Join-Path $UserProfilePath 'AppData\Local\Microsoft\WindowsApps\claude.exe'
+		DefaultConfigFolder = $DefaultConfigFolder
+		ConfigFolder        = $ConfigFolder
+		ConfigJson          = Join-Path $UserProfilePath '.claude.json'
+		CredentialsFile     = Join-Path $ConfigFolder '.credentials.json'
+		IsCurrentUser       = $IsCurrentUser
+	}
+}
+
 function Get-ClaudeCodeStatus {
 	<#
 	.SYNOPSIS
-		Gets the installation and authentication status of Claude Code.
+		Gets the installation, version and sign-in status of Claude Code.
 	.DESCRIPTION
-		Returns an object with installation status, version, paths, and auth status.
+		Returns an object with the install path, installed and available versions, release
+		channel, sign-in status and whether the built-in auto-updater is turned off.
 		Useful for checking before running Start-ClaudeCode or Update-ClaudeCode.
+
+		Sign-in status comes from "claude auth status", which reports the sign-in method in
+		use and exits with 0 when signed in. If that command gives no usable answer,
+		LoggedIn is $null and HasCredentials shows whether a credentials file exists.
 	.PARAMETER Quiet
-		Returns just $true/$false for installed status (for scripting).
+		Returns just $true/$false for installed status (for scripting). Makes no network call.
+	.PARAMETER NoUpdateCheck
+		Skips the npm registry lookup, for offline use or a faster answer.
 	.EXAMPLE
 		Get-ClaudeCodeStatus
 	.EXAMPLE
+		Get-ClaudeCodeStatus -NoUpdateCheck
+	.EXAMPLE
 		if (Get-ClaudeCodeStatus -Quiet) { Start-ClaudeCode }
+	.OUTPUTS
+		PSCustomObject, or System.Boolean with -Quiet.
 	#>
 	[CmdletBinding()]
+	[OutputType([PSCustomObject], [bool])]
 	param(
-		[switch]$Quiet
+		[switch]$Quiet,
+		[switch]$NoUpdateCheck
 	)
 
-	# Paths
-	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
-	$ClaudeFolder = "$Global:ITFolder\ClaudeCode"
-	$ClaudeExe = "$ClaudeFolder\claude.exe"
-	$ClaudeConfig = "$env:USERPROFILE\.claude"
-	$ClaudeJson = "$env:USERPROFILE\.claude.json"
-
-	$Installed = Test-Path $ClaudeExe
-	$HasCredentials = (Test-Path $ClaudeConfig) -or (Test-Path $ClaudeJson)
+	$Paths = Get-ClaudeCodePath
+	$ClaudeExe = $Paths.ClaudeExe
+	$Installed = Test-Path -LiteralPath $ClaudeExe
 
 	if ($Quiet) {
 		return $Installed
 	}
 
-	# Get version if installed
-	$Version = $null
-	$LatestVersion = $null
-	$UpdateAvailable = $false
+	$VersionInfo = $null
+	$LoggedIn = $null
+	$AuthMethod = $null
+	$LoginExpiresAt = $null
 
 	if ($Installed) {
-		# Ensure in PATH for this session
-		if ($env:Path -notlike "*$ClaudeFolder*") { $env:Path = "$env:Path;$ClaudeFolder" }
+		$VersionInfo = Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -SkipLatest:$NoUpdateCheck
 
+		# "claude auth status" prints JSON and exits 0 when signed in, 1 when not
 		try {
-			$Version = (& $ClaudeExe --version 2>$null).Trim()
-		} catch { }
-
-		# Check latest version from npm
-		try {
-			[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-			$npmInfo = Invoke-RestMethod -Uri "https://registry.npmjs.org/@anthropic-ai/claude-code/latest" -UseBasicParsing -ErrorAction SilentlyContinue
-			if ($npmInfo.version) {
-				$LatestVersion = $npmInfo.version
-				if ($Version -and $LatestVersion -and $Version -ne $LatestVersion) {
-					$UpdateAvailable = $true
-				}
-			}
-		} catch { }
+			$AuthJson = (& $ClaudeExe auth status 2>$null | Out-String)
+			$AuthExit = $LASTEXITCODE
+			$Auth = $AuthJson | ConvertFrom-Json -ErrorAction Stop
+			$AuthMethod = $Auth.authMethod
+			$LoginExpiresAt = $Auth.loginExpiresAt
+			$LoggedIn = ($AuthExit -eq 0)
+		} catch {
+			Write-Verbose "claude auth status gave no usable answer: $_"
+		}
 	}
 
-	# Build status object
+	$HasCredentials = Test-Path -LiteralPath $Paths.CredentialsFile
+
+	# Is the built-in background updater turned off machine-wide?
+	$AutoUpdateDisabled = $false
+	if (Test-Path -LiteralPath $Paths.ManagedSettingsFile) {
+		try {
+			$Managed = Get-Content -LiteralPath $Paths.ManagedSettingsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+			if (($null -ne $Managed.env) -and ([string]$Managed.env.DISABLE_AUTOUPDATER -eq '1')) { $AutoUpdateDisabled = $true }
+		} catch {
+			Write-Verbose "Could not read $($Paths.ManagedSettingsFile): $_"
+		}
+	}
+
 	$Status = [PSCustomObject]@{
-		Installed       = $Installed
-		Path            = if ($Installed) { $ClaudeExe } else { $null }
-		Version         = $Version
-		LatestVersion   = $LatestVersion
-		UpdateAvailable = $UpdateAvailable
-		HasCredentials  = $HasCredentials
-		ConfigPath      = $ClaudeConfig
+		Installed          = $Installed
+		Path               = if ($Installed) { $ClaudeExe } else { $null }
+		Version            = if ($VersionInfo) { $VersionInfo.Current } else { $null }
+		LatestVersion      = if ($VersionInfo) { $VersionInfo.Latest } else { $null }
+		Channel            = if ($VersionInfo) { $VersionInfo.Channel } else { $null }
+		UpdateAvailable    = if ($VersionInfo) { $VersionInfo.UpdateAvailable } else { $false }
+		LoggedIn           = $LoggedIn
+		AuthMethod         = $AuthMethod
+		LoginExpiresAt     = $LoginExpiresAt
+		HasCredentials     = $HasCredentials
+		CredentialsPath    = $Paths.CredentialsFile
+		ConfigPath         = $Paths.ConfigFolder
+		AutoUpdateDisabled = $AutoUpdateDisabled
 	}
 
-	# Display if not quiet
 	Write-Host "`n=== Claude Code Status ===" -ForegroundColor Cyan
 
 	if ($Installed) {
 		Write-Host " [OK] Installed: $ClaudeExe" -ForegroundColor Green
-		if ($Version) { Write-Host "      Version: $Version" -ForegroundColor Gray }
-		if ($LatestVersion) { Write-Host "      Latest:  $LatestVersion" -ForegroundColor Gray }
-		if ($UpdateAvailable) { Write-Host "      Update available! Run Update-ClaudeCode" -ForegroundColor Yellow }
+		if ($Status.Version) { Write-Host "      Version: $($Status.Version) ($($Status.Channel) channel)" -ForegroundColor Gray }
+		if ($Status.LatestVersion) { Write-Host "      Latest:  $($Status.LatestVersion)" -ForegroundColor Gray }
+		if ($Status.UpdateAvailable) { Write-Host "      Update available! Run Update-ClaudeCode" -ForegroundColor Yellow }
+		if (-not $NoUpdateCheck -and -not $Status.LatestVersion) { Write-Host "      Could not check for updates." -ForegroundColor Yellow }
+		if ($AutoUpdateDisabled) {
+			Write-Host "      Built-in auto-updater: off (managed settings)" -ForegroundColor Gray
+		} else {
+			Write-Host "      Built-in auto-updater: on. Run Set-ClaudeCodeAutoUpdate -State Disabled (as admin)." -ForegroundColor Yellow
+		}
 	} else {
 		Write-Host " [X] Not installed" -ForegroundColor Red
 		Write-Host "     Run Install-ClaudeCode (as admin) to install." -ForegroundColor Yellow
 	}
 
-	if ($HasCredentials) {
-		Write-Host " [OK] Credentials found for current user" -ForegroundColor Green
+	if ($LoggedIn -eq $true) {
+		$Method = if ($AuthMethod) { " ($AuthMethod)" } else { '' }
+		Write-Host " [OK] Signed in$Method" -ForegroundColor Green
+		if ($LoginExpiresAt) { Write-Host "      Sign-in ends by: $LoginExpiresAt" -ForegroundColor Gray }
+	} elseif ($LoggedIn -eq $false) {
+		Write-Host " [-] Not signed in" -ForegroundColor Yellow
+	} elseif ($HasCredentials) {
+		Write-Host " [?] Sign-in status unknown; a credentials file exists for the current user" -ForegroundColor Yellow
 	} else {
-		Write-Host " [-] No credentials (not logged in)" -ForegroundColor Yellow
+		Write-Host " [-] No credentials file for the current user" -ForegroundColor Yellow
 	}
 
 	Write-Host ""
 	return $Status
+}
+
+function Get-ClaudeCodeVersionInfo {
+	<#
+	.SYNOPSIS
+		Gets the installed and latest available Claude Code versions.
+	.DESCRIPTION
+		Reads the installed version from "claude --version", which prints the number followed
+		by " (Claude Code)", and takes only the number. Looks up the newest version for the
+		release channel from the npm registry's dist-tags for @anthropic-ai/claude-code.
+
+		Versions are compared as [version] objects, so UpdateAvailable is only $true when the
+		installed version is older than the channel's version, never when it is newer.
+
+		The channel is the -Channel parameter if given, otherwise the channel Install-ClaudeCode
+		recorded in channel.txt next to claude.exe, otherwise "latest".
+	.PARAMETER ClaudeExe
+		Path to claude.exe. Defaults to the system-wide install in $ITFolder\ClaudeCode.
+	.PARAMETER Channel
+		Release channel to compare against: latest or stable.
+	.PARAMETER SkipLatest
+		Only read the installed version; make no network call.
+	.PARAMETER TimeoutSec
+		Timeout for the npm registry request, in seconds. Default 5.
+	.EXAMPLE
+		Get-ClaudeCodeVersionInfo
+	.EXAMPLE
+		(Get-ClaudeCodeVersionInfo -Channel stable).UpdateAvailable
+	.OUTPUTS
+		PSCustomObject with Current, Latest ([version] or $null), Channel and UpdateAvailable.
+	#>
+	[CmdletBinding()]
+	[OutputType([PSCustomObject])]
+	param(
+		[string]$ClaudeExe = (Get-ClaudeCodePath).ClaudeExe,
+		[ValidateSet('latest', 'stable')]
+		[string]$Channel,
+		[switch]$SkipLatest,
+		[ValidateRange(1, 120)]
+		[int]$TimeoutSec = 5
+	)
+
+	# Channel: parameter, then the channel saved at install time, then latest
+	if (-not $Channel) {
+		$Channel = 'latest'
+		$ChannelFile = Join-Path (Split-Path -Path $ClaudeExe -Parent) 'channel.txt'
+		if (Test-Path -LiteralPath $ChannelFile) {
+			$Saved = Get-Content -LiteralPath $ChannelFile -TotalCount 1 -ErrorAction SilentlyContinue
+			if ($Saved) { $Saved = $Saved.Trim().ToLowerInvariant() }
+			if ($Saved -in @('latest', 'stable')) { $Channel = $Saved }
+		}
+	}
+
+	$Current = $null
+	if ($ClaudeExe -and (Test-Path -LiteralPath $ClaudeExe)) {
+		try {
+			$Raw = (& $ClaudeExe --version 2>$null | Out-String)
+			if ($Raw -match '(\d+\.\d+\.\d+)') { $Current = [version]$Matches[1] }
+		} catch {
+			Write-Verbose "Could not read the installed version: $_"
+		}
+	}
+
+	$Latest = $null
+	if (-not $SkipLatest) {
+		try {
+			# Add TLS 1.2 (3072) to whatever protocols the session already allows
+			[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]3072
+			$Tags = Invoke-RestMethod -Uri 'https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+			$Tag = [string]$Tags.$Channel
+			if ($Tag -match '^(\d+\.\d+\.\d+)') { $Latest = [version]$Matches[1] }
+		} catch {
+			Write-Verbose "Could not query the npm registry: $_"
+		}
+	}
+
+	[PSCustomObject]@{
+		Current         = $Current
+		Latest          = $Latest
+		Channel         = $Channel
+		UpdateAvailable = [bool]($Current -and $Latest -and ($Current -lt $Latest))
+	}
 }
 
 function Get-ClientDiscovery {

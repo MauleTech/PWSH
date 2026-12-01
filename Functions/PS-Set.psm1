@@ -103,6 +103,123 @@ function Set-ChocolateySources {
     choco source list
 }
 
+function Set-ClaudeCodeAutoUpdate {
+	<#
+	.SYNOPSIS
+		Turns Claude Code's built-in background auto-updater off or on for every user.
+	.DESCRIPTION
+		Sets DISABLE_AUTOUPDATER in the "env" block of the machine-wide managed settings file,
+		C:\Program Files\ClaudeCode\managed-settings.json. Managed settings take priority over
+		user and project settings.
+
+		Install-ClaudeCode turns the updater off because the system-wide copy in
+		$ITFolder\ClaudeCode is updated with Update-ClaudeCode. Left on, the built-in updater
+		downloads new versions into each user's own profile instead, so per-user copies build
+		up while the system-wide copy falls behind.
+
+		DISABLE_AUTOUPDATER only stops the background check. "claude update" and
+		"claude install" still work, and Install-ClaudeCode relies on that, so this function
+		does not use DISABLE_UPDATES, which would block them.
+
+		Other settings already in the file are kept. If the file exists but is not valid JSON
+		it is left untouched, because Claude Code refuses to start with an unreadable managed
+		settings file and the cause should be fixed by hand.
+	.PARAMETER State
+		Disabled adds DISABLE_AUTOUPDATER=1. Enabled removes it, and deletes the file (and the
+		folder, if empty) when nothing else is left in it.
+	.EXAMPLE
+		Set-ClaudeCodeAutoUpdate -State Disabled
+	.EXAMPLE
+		Set-ClaudeCodeAutoUpdate -State Enabled
+	.NOTES
+		Requires: Administrator privileges.
+		Reference: https://code.claude.com/docs/en/setup#disable-auto-updates
+		Reference: https://code.claude.com/docs/en/managed-settings
+	.OUTPUTS
+		System.Boolean. $true if the setting is now in the requested state.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateSet('Enabled', 'Disabled')]
+		[string]$State
+	)
+
+	if (-not (Test-IsAdmin)) {
+		Write-Host "[!] Administrator privileges required to change Claude Code managed settings." -ForegroundColor Red
+		return $false
+	}
+
+	$Paths = Get-ClaudeCodePath
+	$File = $Paths.ManagedSettingsFile
+
+	# Load the existing file so other settings are kept
+	$Settings = $null
+	if (Test-Path -LiteralPath $File) {
+		try {
+			$Settings = Get-Content -LiteralPath $File -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+		} catch {
+			$Settings = $null
+		}
+		if ($Settings -isnot [System.Management.Automation.PSCustomObject]) {
+			Write-Host "[!] $File is not a valid JSON object. Left untouched; fix it by hand." -ForegroundColor Red
+			return $false
+		}
+	}
+
+	$Changed = $false
+	if ($State -eq 'Disabled') {
+		if ($null -eq $Settings) { $Settings = New-Object PSObject }
+		$EnvBlock = $Settings.env
+		if ($EnvBlock -isnot [System.Management.Automation.PSCustomObject]) {
+			$EnvBlock = New-Object PSObject
+			$Settings | Add-Member -NotePropertyName 'env' -NotePropertyValue $EnvBlock -Force
+		}
+		if ([string]$EnvBlock.DISABLE_AUTOUPDATER -ne '1') {
+			$EnvBlock | Add-Member -NotePropertyName 'DISABLE_AUTOUPDATER' -NotePropertyValue '1' -Force
+			$Changed = $true
+		}
+	} elseif ($null -ne $Settings) {
+		$EnvBlock = $Settings.env
+		if ($EnvBlock -is [System.Management.Automation.PSCustomObject] -and $EnvBlock.PSObject.Properties['DISABLE_AUTOUPDATER']) {
+			$EnvBlock.PSObject.Properties.Remove('DISABLE_AUTOUPDATER')
+			if (@($EnvBlock.PSObject.Properties).Count -eq 0) { $Settings.PSObject.Properties.Remove('env') }
+			$Changed = $true
+		}
+	}
+
+	if (-not $Changed) {
+		Write-Verbose "DISABLE_AUTOUPDATER is already in the requested state ($State)."
+		return $true
+	}
+
+	if (-not $PSCmdlet.ShouldProcess($File, "Set the Claude Code auto-updater to $State")) { return $false }
+
+	try {
+		if (@($Settings.PSObject.Properties).Count -eq 0) {
+			# Nothing else in the file: remove it, and the folder if it is now empty
+			Remove-Item -LiteralPath $File -Force -ErrorAction Stop
+			if ((Test-Path -LiteralPath $Paths.ManagedSettingsDir) -and -not (Get-ChildItem -LiteralPath $Paths.ManagedSettingsDir -Force)) {
+				Remove-Item -LiteralPath $Paths.ManagedSettingsDir -Force -ErrorAction SilentlyContinue
+			}
+		} else {
+			if (-not (Test-Path -LiteralPath $Paths.ManagedSettingsDir)) {
+				New-Item -ItemType Directory -Path $Paths.ManagedSettingsDir -Force -ErrorAction Stop | Out-Null
+			}
+			# UTF-8 without a BOM
+			$Json = $Settings | ConvertTo-Json -Depth 20
+			[System.IO.File]::WriteAllText($File, $Json, (New-Object System.Text.UTF8Encoding($false)))
+		}
+	} catch {
+		Write-Host "[!] Could not update $($File): $_" -ForegroundColor Red
+		return $false
+	}
+
+	Write-Verbose "Claude Code auto-updater set to $State in $File."
+	return $true
+}
+
 function Set-ComputerLanguage {
 	param (
 		[string]$Language = "en-US"

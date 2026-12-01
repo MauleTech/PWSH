@@ -191,12 +191,14 @@ Function Add-PathEntry {
 	if (-not $Key) { throw "Could not open the $Scope environment key in the registry for writing." }
 
 	$Changed = $false
+	$Present = $false
 	try {
 		$Raw = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 		$Entries = @($Raw -split ';' | Where-Object { $_.Trim() -ne '' })
 		$Existing = @($Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $Target })
 		if ($Existing.Count -gt 0) {
 			Write-Verbose "$Path is already in the $Scope PATH."
+			$Present = $true
 		} elseif ($PSCmdlet.ShouldProcess("$Scope PATH", "Add $Path")) {
 			$Key.SetValue('Path', (($Entries + $Path) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
 			$Changed = $true
@@ -207,7 +209,8 @@ Function Add-PathEntry {
 
 	if ($Changed) { Send-EnvironmentChangeBroadcast }
 
-	# Current session
+	# Current session (skipped under -WhatIf or when -Confirm was declined)
+	if (-not ($Changed -or $Present)) { return $false }
 	$SessionEntries = @($env:Path -split ';' | Where-Object { $_.Trim() -ne '' })
 	if (-not ($SessionEntries | Where-Object { $_.TrimEnd('\') -eq $Target })) {
 		$env:Path = (($SessionEntries + $Target) -join ';')

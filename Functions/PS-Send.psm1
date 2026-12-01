@@ -13,17 +13,23 @@ Function Send-EnvironmentChangeBroadcast {
 	[CmdletBinding()]
 	param()
 
-	if (-not ('MauleTech.EnvironmentBroadcast' -as [type])) {
-		Add-Type -Namespace MauleTech -Name EnvironmentBroadcast -MemberDefinition @'
+	# The change is already saved by the time this runs, so a failure here (for example
+	# Add-Type blocked by Constrained Language mode) is only a warning
+	try {
+		if (-not ('MauleTech.EnvironmentBroadcast' -as [type])) {
+			Add-Type -Namespace MauleTech -Name EnvironmentBroadcast -MemberDefinition @'
 [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 '@
-	}
+		}
 
-	# HWND_BROADCAST = 0xFFFF, WM_SETTINGCHANGE = 0x1A, SMTO_ABORTIFHUNG = 0x2, 5 second timeout
-	$Result = [UIntPtr]::Zero
-	[void][MauleTech.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xFFFF, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$Result)
-	Write-Verbose "Broadcast environment change to running programs."
+		# HWND_BROADCAST = 0xFFFF, WM_SETTINGCHANGE = 0x1A, SMTO_ABORTIFHUNG = 0x2, 5 second timeout
+		$Result = [UIntPtr]::Zero
+		[void][MauleTech.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xFFFF, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$Result)
+		Write-Verbose "Broadcast environment change to running programs."
+	} catch {
+		Write-Warning "Could not notify running programs of the environment change: $_. New sessions after sign-out will see it."
+	}
 }
 
 Function Send-WakeOnLan {

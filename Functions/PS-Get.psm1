@@ -601,7 +601,10 @@ function Get-ClaudeCodePath {
 
 	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
 	$ClaudeFolder = Join-Path $Global:ITFolder 'ClaudeCode'
-	$ManagedFolder = Join-Path $env:ProgramFiles 'ClaudeCode'
+	# A 32-bit PowerShell (common with RMM agents) sees C:\Program Files (x86) as
+	# ProgramFiles; Claude Code reads the 64-bit Program Files folder
+	$ProgramFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+	$ManagedFolder = Join-Path $ProgramFiles 'ClaudeCode'
 	$DefaultConfigFolder = Join-Path $UserProfilePath '.claude'
 
 	# CLAUDE_CONFIG_DIR is an environment variable of the current session, so it only

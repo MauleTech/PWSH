@@ -194,6 +194,11 @@ function Install-ClaudeCode {
 		# Run in a separate process so the installer's output and any "exit" in it cannot
 		# end this session or end up in this function's return value
 		$PSExe = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
+		# A 32-bit session (common with RMM agents) would start a 32-bit installer on 64-bit
+		# Windows; sysnative reaches the 64-bit Windows PowerShell instead
+		if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+			$PSExe = Join-Path $env:windir 'sysnative\WindowsPowerShell\v1.0\powershell.exe'
+		}
 		& $PSExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $TempScript $Channel | Out-Host
 		Write-Verbose "Installer exit code: $LASTEXITCODE"
 
@@ -215,14 +220,13 @@ function Install-ClaudeCode {
 		Write-Host " [OK] Signed by Anthropic, PBC" -ForegroundColor Green
 
 		Write-Host "`nStep 3: Copying to system-wide location..." -ForegroundColor Yellow
-		if (Test-Path -LiteralPath $ClaudeFolder) {
-			Remove-Item -LiteralPath $ClaudeFolder -Recurse -Force -ErrorAction Stop
+		if ((Test-Path -LiteralPath $ClaudeFolder) -and -not (Remove-DirectoryTree -Path $ClaudeFolder)) {
+			throw "Could not remove the existing $ClaudeFolder."
 		}
-		New-Item -ItemType Directory -Path $ClaudeFolder -Force -ErrorAction Stop | Out-Null
 
-		# Lock the folder down before anything goes in it: Administrators and SYSTEM get full
-		# control, Users get read and execute, and nothing is inherited from $ITFolder (which
-		# may let standard users write). Files copied in afterwards inherit this.
+		# Administrators and SYSTEM get full control, Users get read and execute, and nothing
+		# is inherited from $ITFolder (which may let standard users write). Files copied in
+		# afterwards inherit this.
 		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
 		$Acl.SetAccessRuleProtection($true, $false)
 		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
@@ -237,7 +241,35 @@ function Install-ClaudeCode {
 			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Sid, $Rule[1], $Inherit, $Propagate, 'Allow')))
 		}
 		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+
+		# Create the folder with these permissions already in place, so there is no moment
+		# when it carries the permissions inherited from $ITFolder
+		try {
+			if ($PSVersionTable.PSEdition -eq 'Core') {
+				$null = [System.IO.FileSystemAclExtensions]::CreateDirectory($Acl, $ClaudeFolder)
+			} else {
+				$null = [System.IO.Directory]::CreateDirectory($ClaudeFolder, $Acl)
+			}
+		} catch {
+			Write-Verbose "Could not create the folder with permissions applied ($_). Creating it, then applying them."
+			New-Item -ItemType Directory -Path $ClaudeFolder -Force -ErrorAction Stop | Out-Null
+		}
+		# Apply again in case the folder was recreated by someone else in the meantime
 		Set-Acl -LiteralPath $ClaudeFolder -AclObject $Acl -ErrorAction Stop
+
+		# Verify: protected, owned by Administrators or SYSTEM, no write access for anyone
+		# else, and empty
+		$Check = Get-Acl -LiteralPath $ClaudeFolder
+		$Trusted = @('S-1-5-32-544', 'S-1-5-18')
+		$WriteRights = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+		$WriteRules = @($Check.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+			($_.AccessControlType -eq 'Allow') -and ($Trusted -notcontains $_.IdentityReference.Value) -and (($_.FileSystemRights -band $WriteRights) -ne 0)
+		})
+		$OwnerSid = $Check.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+		$Contents = @(Get-ChildItem -LiteralPath $ClaudeFolder -Force)
+		if (-not $Check.AreAccessRulesProtected -or ($Trusted -notcontains $OwnerSid) -or $WriteRules.Count -gt 0 -or $Contents.Count -gt 0) {
+			throw "$ClaudeFolder does not have the expected locked-down permissions or is not empty. Remove it by hand and try again."
+		}
 		Write-Host " [OK] Folder permissions restricted to Administrators and SYSTEM (Users: read/run)" -ForegroundColor Green
 
 		Copy-Item -LiteralPath $SourceExe -Destination $ClaudeExe -Force -ErrorAction Stop
@@ -246,7 +278,7 @@ function Install-ClaudeCode {
 		# Check the copy that will actually run
 		$Signature = Test-ClaudeCodeSignature -Path $ClaudeExe
 		if (-not $Signature.IsValid) {
-			Remove-Item -LiteralPath $ClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue
+			$null = Remove-DirectoryTree -Path $ClaudeFolder
 			throw "Installed claude.exe failed the signature check: $($Signature.Reason)"
 		}
 		Write-Host " [OK] Installed to $ClaudeFolder" -ForegroundColor Green

@@ -360,8 +360,12 @@ Function Test-ClaudeCodeSignature {
 		if ($Sig.SignerCertificate) { $Signer = $Sig.SignerCertificate.Subject }
 		if ($Status -ne 'Valid') {
 			$Reason = "Signature status is $Status. $($Sig.StatusMessage)"
-		} elseif ($Signer -notmatch '(^|,\s*)(CN|O)="?Anthropic, PBC"?(\s*,|$)') {
-			$Reason = "Signed by an unexpected publisher: $Signer"
+		} else {
+			# Format($true) puts each part of the subject on its own line, so a comma inside
+			# another field's value cannot fake a CN or O entry
+			$Fields = $Sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | ForEach-Object { $_.Trim() }
+			$Match = $Fields | Where-Object { $_ -cmatch '^(CN|O)="?Anthropic, PBC"?$' }
+			if (-not $Match) { $Reason = "Signed by an unexpected publisher: $Signer" }
 		}
 	}
 

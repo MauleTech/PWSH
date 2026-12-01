@@ -139,8 +139,7 @@ function Remove-ClaudeCode {
 		param([string]$Target, [string]$Label)
 		if (-not (Test-Path -LiteralPath $Target)) { return $null }
 		if (-not $PSCmdlet.ShouldProcess($Target, "Remove $Label")) { return $null }
-		Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
-		if (Test-Path -LiteralPath $Target) {
+		if (-not (Remove-DirectoryTree -Path $Target -Confirm:$false)) {
 			Write-Host " [!] Could not remove $Label ($Target)" -ForegroundColor Red
 			return $false
 		}
@@ -152,15 +151,13 @@ function Remove-ClaudeCode {
 	$ClearProfile = {
 		param($ProfilePaths, [bool]$DoPurge, [string]$Who)
 		$Results = @()
+		$Results += & $RemoveItem $ProfilePaths.CredentialsFile "credentials for $Who"
 		if ($DoPurge) {
 			$Results += & $RemoveItem $ProfilePaths.DefaultConfigFolder ".claude folder for $Who"
 			$Results += & $RemoveItem $ProfilePaths.ConfigJson ".claude.json for $Who"
 			if ($ProfilePaths.ConfigFolder -ne $ProfilePaths.DefaultConfigFolder) {
-				$Results += & $RemoveItem $ProfilePaths.CredentialsFile "credentials for $Who"
 				Write-Host " [-] CLAUDE_CONFIG_DIR points to $($ProfilePaths.ConfigFolder); only its credentials file was removed." -ForegroundColor Yellow
 			}
-		} else {
-			$Results += & $RemoveItem $ProfilePaths.CredentialsFile "credentials for $Who"
 		}
 		return (@($Results | Where-Object { $null -ne $_ }).Count -gt 0)
 	}
@@ -174,13 +171,14 @@ function Remove-ClaudeCode {
 		try { & $LogoutExe auth logout 2>$null | Out-Host } catch { Write-Verbose "claude auth logout failed: $_" }
 	}
 
-	# Current user's files
-	$Found = & $ClearProfile $Paths ([bool]($Purge -or $Full)) $env:USERNAME
-	if (-not $Found) {
+	# Current user's credentials file
+	$Found = & $ClearProfile $Paths $false $env:USERNAME
+	if (-not $Found -and -not $WhatIfPreference) {
 		Write-Host " [-] No Claude Code credentials left on disk for $env:USERNAME" -ForegroundColor Gray
 	}
 
-	# Check that Claude Code no longer finds a credential for this user
+	# Check that Claude Code no longer finds a credential for this user. This runs before
+	# any purge, since starting claude may recreate its configuration files.
 	if ($LogoutExe -and -not $WhatIfPreference -and (Test-Path -LiteralPath $LogoutExe)) {
 		try {
 			$AuthJson = (& $LogoutExe auth status 2>$null | Out-String)
@@ -195,6 +193,11 @@ function Remove-ClaudeCode {
 		} catch {
 			Write-Verbose "claude auth status failed: $_"
 		}
+	}
+
+	# Then the rest of the current user's configuration
+	if ($Purge -or $Full) {
+		$null = & $ClearProfile $Paths $true $env:USERNAME
 	}
 
 	# Every other profile on the machine
@@ -217,13 +220,13 @@ function Remove-ClaudeCode {
 		$null = & $RemoveItem $ClaudeFolder 'program folder'
 
 		if ($PSCmdlet.ShouldProcess('System PATH', "Remove $ClaudeFolder")) {
-			if (Remove-PathEntry -Path $ClaudeFolder -Scope Machine) {
+			if (Remove-PathEntry -Path $ClaudeFolder -Scope Machine -Confirm:$false) {
 				Write-Host " [OK] Removed from system PATH" -ForegroundColor Green
 			}
 		}
 
 		if ((Test-Path -LiteralPath $Paths.ManagedSettingsFile) -and $PSCmdlet.ShouldProcess($Paths.ManagedSettingsFile, 'Remove DISABLE_AUTOUPDATER')) {
-			if (Set-ClaudeCodeAutoUpdate -State Enabled) {
+			if (Set-ClaudeCodeAutoUpdate -State Enabled -Confirm:$false) {
 				Write-Host " [OK] Removed DISABLE_AUTOUPDATER from managed settings" -ForegroundColor Green
 			}
 		}
@@ -231,7 +234,7 @@ function Remove-ClaudeCode {
 		# Per-user native installs (the current profile, plus every profile with -AllUsers)
 		foreach ($ProfilePath in (@($env:USERPROFILE) + $OtherProfiles)) {
 			if ($PSCmdlet.ShouldProcess($ProfilePath, 'Remove per-user Claude Code install')) {
-				$null = Remove-ClaudeCodeUserInstall -UserProfilePath $ProfilePath
+				$null = Remove-ClaudeCodeUserInstall -UserProfilePath $ProfilePath -Confirm:$false
 			}
 		}
 
@@ -288,8 +291,7 @@ function Remove-ClaudeCodeUserInstall {
 	foreach ($Item in @($Paths.UserBinExe, $Paths.UserShareFolder, $Paths.LegacyUserFolder, $Paths.LegacyUserExe)) {
 		if (-not (Test-Path -LiteralPath $Item)) { continue }
 		if (-not $PSCmdlet.ShouldProcess($Item, 'Remove')) { continue }
-		Remove-Item -LiteralPath $Item -Recurse -Force -ErrorAction SilentlyContinue
-		if (Test-Path -LiteralPath $Item) {
+		if (-not (Remove-DirectoryTree -Path $Item -Confirm:$false)) {
 			Write-Host " [!] Could not remove $Item" -ForegroundColor Red
 			$AllRemoved = $false
 		} else {
@@ -311,6 +313,67 @@ function Remove-ClaudeCodeUserInstall {
 	}
 
 	return $AllRemoved
+}
+
+Function Remove-DirectoryTree {
+	<#
+	.SYNOPSIS
+		Deletes a file or folder tree without following junctions or symbolic links.
+	.DESCRIPTION
+		Windows PowerShell 5.1's Remove-Item -Recurse can follow a directory junction and
+		delete the contents of the folder it points to. When an administrator cleans up a
+		folder a standard user can write to (another user's profile, or a folder under
+		$ITFolder), that user could plant a junction to a system folder and have it wiped.
+
+		This walks the tree itself. A junction or symbolic link is removed as a link (a
+		non-recursive delete), and whatever it points to is never entered. Read-only folders
+		and files are made writable so they can be deleted.
+	.PARAMETER Path
+		File or folder to delete.
+	.EXAMPLE
+		Remove-DirectoryTree -Path "$env:USERPROFILE\.claude"
+	.EXAMPLE
+		if (-not (Remove-DirectoryTree -Path 'C:\IT\ClaudeCode')) { Write-Host "Could not remove it." -ForegroundColor Red }
+	.OUTPUTS
+		System.Boolean. $true if the path no longer exists.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Path
+	)
+
+	if (-not (Test-Path -LiteralPath $Path)) { return $true }
+	if (-not $PSCmdlet.ShouldProcess($Path, 'Remove without following links')) { return $false }
+
+	$ReparsePoint = [System.IO.FileAttributes]::ReparsePoint
+	$ReadOnly = [System.IO.FileAttributes]::ReadOnly
+
+	function Remove-TreeNode {
+		param([System.IO.FileSystemInfo]$Node)
+		$IsLink = (($Node.Attributes -band $ReparsePoint) -eq $ReparsePoint)
+		try {
+			if (-not $IsLink -and (($Node.Attributes -band $ReadOnly) -eq $ReadOnly)) {
+				$Node.Attributes = $Node.Attributes -bxor $ReadOnly
+			}
+			if ($Node -is [System.IO.DirectoryInfo]) {
+				if (-not $IsLink) {
+					foreach ($Child in @($Node.GetFileSystemInfos())) { Remove-TreeNode -Node $Child }
+				}
+				# Non-recursive: for a junction or directory symbolic link this removes only the link
+				[System.IO.Directory]::Delete($Node.FullName, $false)
+			} else {
+				[System.IO.File]::Delete($Node.FullName)
+			}
+		} catch {
+			Write-Verbose "Could not remove $($Node.FullName): $_"
+		}
+	}
+
+	Remove-TreeNode -Node (Get-Item -LiteralPath $Path -Force)
+	return (-not (Test-Path -LiteralPath $Path))
 }
 
 Function Remove-DuplicateFiles {
@@ -764,12 +827,14 @@ Function Remove-PathEntry {
 	if (-not $Key) { throw "Could not open the $Scope environment key in the registry for writing." }
 
 	$Changed = $false
+	$Absent = $false
 	try {
 		$Raw = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 		$Entries = @($Raw -split ';' | Where-Object { $_.Trim() -ne '' })
 		$Kept = @($Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $Target })
 		if ($Kept.Count -eq $Entries.Count) {
 			Write-Verbose "$Path is not in the $Scope PATH."
+			$Absent = $true
 		} elseif ($PSCmdlet.ShouldProcess("$Scope PATH", "Remove $Path")) {
 			if ($Kept.Count -eq 0 -and $Scope -eq 'User') {
 				$Key.DeleteValue('Path', $false)
@@ -784,7 +849,8 @@ Function Remove-PathEntry {
 
 	if ($Changed) { Send-EnvironmentChangeBroadcast }
 
-	# Current session
+	# Current session (skipped under -WhatIf or when -Confirm was declined)
+	if (-not ($Changed -or $Absent)) { return $false }
 	$env:Path = ((@($env:Path -split ';') | Where-Object { $_.Trim() -ne '' -and $_.TrimEnd('\') -ne $Target }) -join ';')
 
 	return $Changed

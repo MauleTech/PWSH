@@ -219,6 +219,332 @@ Function Add-PathEntry {
 	return $Changed
 }
 
+Function Add-PinToTaskbar {
+	<#
+	.SYNOPSIS
+		Pins a desktop app, with optional arguments, to the taskbar for the current user, a named user, or all users.
+	.DESCRIPTION
+		Uses the method Microsoft supports for Windows 10 and 11: a taskbar layout XML file applied by the
+		"Start Layout" policy. By default the pin is for the current user only (the User Configuration
+		version of the policy). -User picks another account and -AllUsers sets the machine policy instead,
+		which covers every user on the computer, including future users.
+
+		1. Creates a normal (non-advertised) shortcut with the target, arguments, working directory and icon
+		   you give. It goes in the user's own Start Menu, or in the All Users Start Menu with -AllUsers.
+		   This is the shortcut that gets pinned, so its settings are fully under your control.
+		2. Adds that shortcut to a taskbar layout XML in %ProgramData%\MauleTech:
+		   TaskbarLayout-<SID>.xml for one user, or TaskbarLayout.xml for all users.
+		   Pins already in the file are kept, so you can run this once per app.
+		3. Sets the policy values LockedStartLayout=1 and StartLayoutFile=<layout path> under
+		   Software\Policies\Microsoft\Windows\Explorer in that user's registry (HKEY_USERS\<SID>),
+		   or in HKLM with -AllUsers.
+
+		Pins appear at the user's next sign-in. Placing a shortcut in
+		%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar is not enough on its own,
+		because Explorer also tracks pins in HKCU\...\Explorer\Taskband, which is undocumented.
+	.PARAMETER Name
+		Name of the shortcut and the label shown in Start, without ".lnk". Example: "MailCraft"
+	.PARAMETER TargetPath
+		Full path to the program. Example: "C:\Program Files\MailCraft\mailcraft.exe"
+	.PARAMETER Arguments
+		Command-line arguments for the program. Example: "--control 7991"
+	.PARAMETER WorkingDirectory
+		The "Start in" folder. Defaults to the folder that contains TargetPath.
+	.PARAMETER IconLocation
+		Icon path and index, such as "C:\Program Files\MailCraft\mailcraft.exe,0". Defaults to the first icon in TargetPath.
+	.PARAMETER Description
+		The shortcut's Comment field, shown as its tooltip.
+	.PARAMETER WindowStyle
+		Normal (default), Maximized or Minimized.
+	.PARAMETER User
+		Pin for this account instead of the current user: "name", "DOMAIN\name" or "AzureAD\name".
+		The user must have signed in to this computer before. Works while they are signed out.
+	.PARAMETER AllUsers
+		Pin for every user on the computer, including future users, using the machine policy.
+	.PARAMETER PinGeneration
+		Windows 11 23H2 with KB5060826 or 24H2 with KB5060829 and later only. Lets users unpin the app without
+		it being pinned again at the next policy refresh. Raise the number to pin it again.
+		On older builds the whole taskbar layout fails to apply, so only use it on patched devices.
+	.PARAMETER LayoutPath
+		Use this layout XML file instead of the default in %ProgramData%\MauleTech.
+	.PARAMETER Force
+		Replace a Start Layout policy that already points at a different file.
+	.EXAMPLE
+		Add-PinToTaskbar -Name "MailCraft" -TargetPath "C:\Program Files\MailCraft\mailcraft.exe" -Arguments "--control 7991"
+		Pins MailCraft with its control port argument for the current user.
+	.EXAMPLE
+		Add-PinToTaskbar -Name "MailCraft" -TargetPath "C:\Program Files\MailCraft\mailcraft.exe" -Arguments "--control 7991" -User "jsmith"
+		Pins MailCraft for jsmith, even when run as SYSTEM from an RMM tool or while jsmith is signed out.
+	.EXAMPLE
+		Add-PinToTaskbar -Name "MailCraft" -TargetPath "C:\Program Files\MailCraft\mailcraft.exe" -Arguments "--control 7991" -AllUsers
+		Pins MailCraft for every user, current and future.
+	.NOTES
+		Requires administrator rights, because the policy keys are read-only for standard users.
+		Run as SYSTEM with no -User, it pins for the user signed in at the console.
+		Pins apply at the next sign-in. By default, policy pins come back at the next policy refresh if the user
+		unpins them (see -PinGeneration). Policy pins are placed after the default and user-pinned apps.
+		A user's own layout replaces the all-users layout for that user. When a user layout is first created,
+		it is seeded with the all-users pins, but later -AllUsers pins will not reach that user.
+		Windows 10: a policy layout that only has a taskbar section also locks the Start tiles to the Windows default.
+		Undo with Remove-PinFromTaskbar.
+		Reference: https://learn.microsoft.com/windows/configuration/taskbar/pinned-apps
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'CurrentUser')]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Name,
+
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$TargetPath,
+
+		[string]$Arguments,
+
+		[string]$WorkingDirectory,
+
+		[string]$IconLocation,
+
+		[string]$Description,
+
+		[ValidateSet('Normal', 'Maximized', 'Minimized')]
+		[string]$WindowStyle = 'Normal',
+
+		[Parameter(Mandatory = $true, ParameterSetName = 'User')]
+		[ValidateNotNullOrEmpty()]
+		[string]$User,
+
+		[Parameter(Mandatory = $true, ParameterSetName = 'AllUsers')]
+		[switch]$AllUsers,
+
+		[ValidateRange(1, 2147483647)]
+		[int]$PinGeneration,
+
+		[string]$LayoutPath,
+
+		[switch]$Force
+	)
+
+	if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+		Write-Host "The name '$Name' contains characters that are not allowed in a file name." -ForegroundColor Red
+		return
+	}
+
+	$isElevated = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+	if (-not $isElevated) {
+		Write-Host "Add-PinToTaskbar must be run as administrator." -ForegroundColor Red
+		return
+	}
+
+	try {
+		$target = Get-TaskbarPinTarget -User $User -AllUsers:$AllUsers
+	} catch {
+		Write-Host $_.Exception.Message -ForegroundColor Red
+		return
+	}
+
+	try {
+		Write-Host "Pinning '$Name' for: $($target.UserName)" -ForegroundColor Cyan
+		if (-not $LayoutPath) { $LayoutPath = $target.LayoutPath }
+		$LayoutPath = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($LayoutPath))
+		$policyKey = $target.PolicyKey
+		$machinePolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+
+		# Do not take over a Start Layout policy that something else manages
+		$existingPolicy = Get-ItemProperty -LiteralPath $policyKey -ErrorAction SilentlyContinue
+		if ($existingPolicy -and $existingPolicy.StartLayoutFile) {
+			$existingFile = [Environment]::ExpandEnvironmentVariables($existingPolicy.StartLayoutFile)
+			if ($existingFile -ine $LayoutPath -and -not $Force) {
+				Write-Host "A Start Layout policy for $($target.UserName) already points at '$existingFile'." -ForegroundColor Red
+				Write-Host "If a domain GPO set it, change that GPO instead. Otherwise rerun with -LayoutPath '$existingFile' to add to it, or -Force to replace it." -ForegroundColor Yellow
+				return
+			}
+		}
+		$mdmStart = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Start' -ErrorAction SilentlyContinue
+		if ($mdmStart -and $mdmStart.StartLayout) {
+			Write-Host "An MDM (Intune) Start Layout policy appears to be set on this device. It may conflict with this policy." -ForegroundColor Yellow
+		}
+		if ($target.Scope -eq 'AllUsers') {
+			# A user's own layout wins over the machine layout, so those users will not see all-users pins
+			foreach ($hive in @(Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-[\d-]+$' })) {
+				$userPolicy = Get-ItemProperty -LiteralPath "$($hive.PSPath)\Software\Policies\Microsoft\Windows\Explorer" -ErrorAction SilentlyContinue
+				if ($userPolicy -and $userPolicy.StartLayoutFile) {
+					Write-Host "Note: user $($hive.PSChildName) has a per-user layout ($($userPolicy.StartLayoutFile)), so they will not get all-users pins." -ForegroundColor Yellow
+				}
+			}
+		}
+
+		$build = [Environment]::OSVersion.Version.Build
+		if ($build -lt 22000) {
+			Write-Host "Windows 10 detected: a policy layout with only a taskbar section also locks the Start tiles to the Windows default." -ForegroundColor Yellow
+		}
+		if ($PSBoundParameters.ContainsKey('PinGeneration')) {
+			Write-Host "PinGeneration needs Windows 11 23H2 (KB5060826) or 24H2 (KB5060829) or later. On older builds no taskbar pins from this layout apply." -ForegroundColor Yellow
+		}
+
+		if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
+			Write-Host "Warning: '$TargetPath' was not found. The shortcut will still be created, but the pin will not show until the program exists." -ForegroundColor Yellow
+		}
+
+		# 1. Create a plain shortcut in the user's (or All Users) Start Menu
+		$shortcutPath = Join-Path -Path $target.StartMenuDir -ChildPath "$Name.lnk"
+		$linkPathForXml = "$($target.XmlStartMenuDir)\$Name.lnk"
+
+		if (-not $WorkingDirectory) { $WorkingDirectory = Split-Path -Path $TargetPath -Parent }
+		if (-not $IconLocation) { $IconLocation = "$TargetPath,0" }
+		$windowStyleMap = @{ 'Normal' = 1; 'Maximized' = 3; 'Minimized' = 7 }
+
+		if ($PSCmdlet.ShouldProcess($shortcutPath, "Create shortcut to '$TargetPath $Arguments'")) {
+			if (-not (Test-Path -LiteralPath $target.StartMenuDir)) {
+				New-Item -Path $target.StartMenuDir -ItemType Directory -Force | Out-Null
+			}
+			if (Test-Path -LiteralPath $shortcutPath) {
+				Write-Host "Replacing existing shortcut: $shortcutPath" -ForegroundColor Yellow
+			}
+			$WshShell = New-Object -ComObject WScript.Shell
+			try {
+				$Shortcut = $WshShell.CreateShortcut($shortcutPath)
+				$Shortcut.TargetPath = $TargetPath
+				$Shortcut.Arguments = [string]$Arguments
+				$Shortcut.WorkingDirectory = $WorkingDirectory
+				$Shortcut.IconLocation = $IconLocation
+				$Shortcut.WindowStyle = $windowStyleMap[$WindowStyle]
+				if ($Description) { $Shortcut.Description = $Description }
+				$Shortcut.Save()
+			} finally {
+				[void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($WshShell)
+			}
+			Write-Host "Created shortcut: $shortcutPath" -ForegroundColor Green
+		}
+
+		# 2. Add the shortcut to the taskbar layout XML
+		$nsLayout = 'http://schemas.microsoft.com/Start/2014/LayoutModification'
+		$nsDefault = 'http://schemas.microsoft.com/Start/2014/FullDefaultLayout'
+		$nsTaskbar = 'http://schemas.microsoft.com/Start/2014/TaskbarLayout'
+		$template = @"
+<?xml version="1.0" encoding="utf-8"?>
+<LayoutModificationTemplate xmlns="$nsLayout" xmlns:defaultlayout="$nsDefault" xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout" xmlns:taskbar="$nsTaskbar" Version="1">
+  <CustomTaskbarLayoutCollection>
+    <defaultlayout:TaskbarLayout>
+      <taskbar:TaskbarPinList>
+      </taskbar:TaskbarPinList>
+    </defaultlayout:TaskbarLayout>
+  </CustomTaskbarLayoutCollection>
+</LayoutModificationTemplate>
+"@
+
+		# A new per-user layout starts from the all-users layout, because it replaces it for this user
+		$sourcePath = $null
+		if (Test-Path -LiteralPath $LayoutPath -PathType Leaf) {
+			$sourcePath = $LayoutPath
+		} elseif ($target.Scope -eq 'User') {
+			$machinePolicy = Get-ItemProperty -LiteralPath $machinePolicyKey -ErrorAction SilentlyContinue
+			if ($machinePolicy -and $machinePolicy.StartLayoutFile) {
+				$machineFile = [Environment]::ExpandEnvironmentVariables($machinePolicy.StartLayoutFile)
+				if (Test-Path -LiteralPath $machineFile -PathType Leaf) {
+					$sourcePath = $machineFile
+					Write-Host "Starting from the all-users layout ($machineFile) so this user keeps those pins." -ForegroundColor Cyan
+				}
+			}
+		}
+
+		$xml = New-Object System.Xml.XmlDocument
+		$xml.XmlResolver = $null
+		try {
+			if ($sourcePath) {
+				# DTDs are refused so a tampered file cannot expand entities or reach external resources
+				$readerSettings = New-Object System.Xml.XmlReaderSettings
+				$readerSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+				$readerSettings.XmlResolver = $null
+				$reader = [System.Xml.XmlReader]::Create($sourcePath, $readerSettings)
+				try { $xml.Load($reader) } finally { $reader.Dispose() }
+				Write-Verbose "Loaded layout: $sourcePath"
+			} else {
+				$xml.LoadXml($template)
+				Write-Verbose "Starting a new layout file: $LayoutPath"
+			}
+		} catch {
+			Write-Host "Could not read the layout file '$sourcePath': $($_.Exception.Message)" -ForegroundColor Red
+			return
+		}
+
+		$nsMgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+		$nsMgr.AddNamespace('lm', $nsLayout)
+		$nsMgr.AddNamespace('dl', $nsDefault)
+		$nsMgr.AddNamespace('tb', $nsTaskbar)
+		$pinList = $xml.SelectSingleNode('/lm:LayoutModificationTemplate/lm:CustomTaskbarLayoutCollection/dl:TaskbarLayout[not(@Region)]/tb:TaskbarPinList', $nsMgr)
+		if (-not $pinList) {
+			Write-Host "'$sourcePath' has no taskbar pin list without a Region. Add the pin to that file by hand, or use a different -LayoutPath." -ForegroundColor Red
+			return
+		}
+
+		$pinNode = $null
+		foreach ($node in @($pinList.SelectNodes('tb:DesktopApp', $nsMgr))) {
+			$linkPath = $node.GetAttribute('DesktopApplicationLinkPath')
+			if ($linkPath -ieq $linkPathForXml) {
+				$pinNode = $node
+			} elseif ($linkPath -eq '#leaveempty') {
+				# Placeholder from Microsoft's "remove pins" sample; not needed once a real pin exists
+				[void]$pinList.RemoveChild($node)
+			}
+		}
+		if ($pinNode) {
+			Write-Host "'$Name' is already in the taskbar layout." -ForegroundColor Cyan
+		} else {
+			$pinNode = $xml.CreateElement('taskbar', 'DesktopApp', $nsTaskbar)
+			$pinNode.SetAttribute('DesktopApplicationLinkPath', $linkPathForXml)
+			[void]$pinList.AppendChild($pinNode)
+		}
+		if ($PSBoundParameters.ContainsKey('PinGeneration')) {
+			$pinNode.SetAttribute('PinGeneration', [string]$PinGeneration)
+		}
+
+		if ($PSCmdlet.ShouldProcess($LayoutPath, "Save taskbar layout")) {
+			$layoutDir = Split-Path -Path $LayoutPath -Parent
+			if (-not (Test-Path -LiteralPath $layoutDir)) {
+				New-Item -Path $layoutDir -ItemType Directory -Force | Out-Null
+			}
+			# Saving every time also updates the file timestamp, which is what tells Windows to reapply the layout at sign-in
+			$writerSettings = New-Object System.Xml.XmlWriterSettings
+			$writerSettings.Indent = $true
+			$writerSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+			$writer = [System.Xml.XmlWriter]::Create($LayoutPath, $writerSettings)
+			try { $xml.Save($writer) } finally { $writer.Dispose() }
+			Write-Host "Saved taskbar layout: $LayoutPath" -ForegroundColor Green
+		}
+
+		# 3. Point the Start Layout policy at the layout file
+		if ($PSCmdlet.ShouldProcess($policyKey, "Set LockedStartLayout=1 and StartLayoutFile=$LayoutPath")) {
+			if (-not (Test-Path -LiteralPath $policyKey)) {
+				New-Item -Path $policyKey -Force | Out-Null
+			}
+			New-ItemProperty -LiteralPath $policyKey -Name 'LockedStartLayout' -Value 1 -PropertyType DWord -Force | Out-Null
+			New-ItemProperty -LiteralPath $policyKey -Name 'StartLayoutFile' -Value $LayoutPath -PropertyType ExpandString -Force | Out-Null
+			Write-Host "Start Layout policy set. '$Name' will be pinned for $($target.UserName) at the next sign-in." -ForegroundColor Green
+		}
+
+		Write-Output ([PSCustomObject]@{
+			Name         = $Name
+			PinnedFor    = $target.UserName
+			ShortcutPath = $shortcutPath
+			LayoutPath   = $LayoutPath
+			PolicyKey    = $policyKey
+			Target       = $TargetPath
+			Arguments    = $Arguments
+		})
+	} finally {
+		if ($target.HiveLoaded) {
+			# Registry handles must be released before the hive can be unloaded
+			[GC]::Collect()
+			[GC]::WaitForPendingFinalizers()
+			$null = & reg.exe unload "HKU\$($target.SID)" 2>&1
+			if ($LASTEXITCODE -ne 0) {
+				Write-Host "Could not unload the registry hive HKU\$($target.SID). It will unload at the next restart." -ForegroundColor Yellow
+			}
+		}
+	}
+}
+
 Function Add-RDPShortcut {
 	<#
 	.SYNOPSIS
@@ -1136,8 +1462,8 @@ Function Add-WiFiProfile {
 # SIG # Begin signature block
 # MIIoCgYJKoZIhvcNAQcCoIIn+zCCJ/cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAKV6XvBVGu/0mZ
-# +w9XblO8GaGRt5hzE8zJlTJCmFQ9X6CCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA5Q9xhXCN3BkeT
+# C0LR3m2FtruyOgURM/VSyg1H0CapeqCCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1319,33 +1645,33 @@ Function Add-WiFiProfile {
 # MjAyMiBDQS0xAhANpRSGcCSUvHN8LRJjFZTxMA0GCWCGSAFlAwQCAQUAoIGEMBgG
 # CisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcC
 # AQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkEMSIE
-# IISDDkwOdsZ/xj4rrKTz3SojCgqPM9WivnMnoBifDS0XMA0GCSqGSIb3DQEBAQUA
-# BIICAEfWSNBXMQV2IYoUhP5q+lIaxSV4uA862ANcEFThsgvWkhLHBJ9gI8wgFEDK
-# LaktbO4lRNRTnWs5HVbICkX4zwpuJtBnjmnVD/OWnzJwvYnbpPAjkUPgBpOGjzov
-# 2OlCkY//t7R50xDqVDTQb8w/sCaTqchvG+lVqmRjvS14xnodV1WFS7yCbf2QaZyd
-# iN52zdi1+C1B3Oi20pkz5bdkaPKLcZcztkGLGe+eVxRl+G40I6hqLFc+/PZz0gHW
-# irx2d6ypdRr/CKRLccdaOlBjb3V/UFHZdkNEbNXeWq1CX+UUXgOriZd+gmVpjBQb
-# FtCkSos9nqQu9y/eN5UqMD5RC61BP3Ftu0ETpdeVBL6FAtgXFyRMIGXd31kXaZ6e
-# QlkFjmeENxBpo2gjTapGwHoLaXgriZzl1Tii3a5qLF4HciqLnIqgeLfysSSAJNaC
-# VP/rRcWJiaoGN4aMm+94P2c7FQYNwekdWodrnJ1WpH1cIPYIagVk4tGTKHR3Py7c
-# ksZqHra/mICKi8nmxU1GJztqWCBHEGfUiwBPMqy81gU2lVPrH0CPLYXfolwwinOg
-# prQww/QSNwPsUkP+HlXxI4h+DgpY+a1/nQLvmmejLYxCI0jDWFv8EvPjCP4dbDqH
-# k0lT7CsPgbhyMbQ7tnDgdGSuFaZsYR9rz8sp/zVWbXHzuBh6oYIDJjCCAyIGCSqG
+# IG7Meb7Qinp4yiAkE8wVZV3irdOw1SOkp2vqIgUc60IrMA0GCSqGSIb3DQEBAQUA
+# BIICABimjTyLO6aUGW2KulKW19zC6QHLuLHhymwGCez7BAmgHzD0FyLMee4KpVtS
+# uV88Nylo5t2joktWIayVph2s6FFCP0NJF/UeTSFCChchqKXWZ7QP3t5Kpw1kuymc
+# c5UWAweBSdhGIzJTpG7KviEuQ21WDatUq227tZGJNuV11quyTwPyWqTQDYZG3AYV
+# uSnARePYLZFXuQGVjNjVWEgQU7gjT5s2CQKSuGWcZCGUgK62IzqOgGta0fNQyCx8
+# YkOgFitCdfQB4I5iN0beKJhopmznw/85LHYAceCABdo/inMB45XrWMhcAU/ez1/J
+# Tz1GordlBWPV123oaerhWTmG2Ge37uTNeTGK3kJL9Vgrrg5waW08q1qaRxNlelf3
+# bBfoIvLuLSBZzmKRvifNBy7DfhkwLTtoY7Vc/yyeNdlcwtvStBS1u6yBOI1kU6oJ
+# yjljoeuDsYH4cCq7ZwgiY0x7x64/7WeYR28GtqcVJfWP/GE5aGQxyzhjqegeiJAo
+# 4pBvf2uXzWOpWOemYvwMlpfPpVgriY9pkgBCbufCW8KwBGtfS95SMBfCkfDfJdpS
+# MomozjyAwJbKqaKQ8iaNUEi6/r8ryMACvJtFIHFrdyxk8HuuvgHDCrQyD4kR0+tX
+# lWJhv2JaR78TgN8eeNxc6RiDm4js6geKbctBtRiAp4Wy4w9hoYIDJjCCAyIGCSqG
 # SIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRp
 # Z2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVT
 # dGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+RU7bww+P+ZIY
 # NTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJ
-# KoZIhvcNAQkFMQ8XDTI2MTEzMDE3Mjk0MlowLwYJKoZIhvcNAQkEMSIEIBI5q+Y6
-# 9BaEt5IbTEr2ck+27XuAD8IajtKxRHUgaOBSMA0GCSqGSIb3DQEBAQUABIICAAEk
-# /IQYdZ8GhA61q5MuaKL/A1ELbfHTc8vpcNcWXs03seAF4MCjE3cBLFq4rXMCfFfS
-# 3ZzbA4SbLn4wR7kO1v/arzKORvLj+J5yjL11okKx2njfeZ5YHtC+LDb7NeaBZa6O
-# LJBCtnfSBQkHHjePbNoJhIBAmCtt+n4fxpwWtYRkapOaJBpOHWpCbaC569fp1shN
-# CKJeo3ejZW51nDLER4XE1LWIfuhC2y3w0LqPR+rGZE4YFUjvkBzYyBPbmBAYrKIX
-# riWt7RkD2/QFdblIcCMKfVXguGQwdsu/XEKKhGrNJrRXrfBG0GORJJOSmOY5uSbK
-# 2rrjYgxqN16vcw3W/ROtvC0g22Jeu+5bkZ83RKlEpcTFCUsiCrCGotQmZFbLDL/S
-# bRDjfkZTzr+bpTEoEJuw5MNj2mgVTAVKFhcPFqb+dwd4FiewDEuidUgLNf0wiSCy
-# NUQQAulEYGThp2eITroePs2vBogDRnO43iPZpu1fR315NS44JcaIn7C4YC9KvDGN
-# 9o0VJlmPcITDOy952w6jIbRcaoVxaNWaWDk9+k2n28tpdWcI0q57l+pDsyoch3AC
-# ueK4G/GMHecB6YbX3XPG911XZhlyuXADd4YjOxmh5gLNZeLeSCDtj9kAYn8Klg99
-# CjGQVYgJHyebKw0jwyt5t9kq1P1S0SAN86pKb9W5
+# KoZIhvcNAQkFMQ8XDTI2MTIwMzIzMDE1NlowLwYJKoZIhvcNAQkEMSIEIITnLjf6
+# VL0qWTx70By2mFWZIEcQMxDsV5EX23VMlYmrMA0GCSqGSIb3DQEBAQUABIICAJiM
+# TlvaN/DlLmJxppA5V9QkWBwVa5fU5kfa03eG//rRTUswkhoQk2kb08IAgZHiMfQa
+# jAnUHNDOhhL2IbTRel7oM4GaowAEROQheT3j6LTcE0clH6TFmNumWWibEe6WAdej
+# xyXI0Xu/F3TBkNB0vz7Ql45xXk4OeF7F9scPMiWNIxF8q5c4WpjCGsuN1d+eRz0d
+# wUdqWWJs3gpksWqbGi0psZplVl1hxaHiU6RFhmQ9Jkg+Ks9BdGxI163rl99GTJ4q
+# bmyLTmi9+V8Jl4y+KpLhyph1CCki77m7thoF21/viR+2AqintAbFlDslEpqJ82Eq
+# abdiG4gpMg5hORW2F7xTcZaPw3v6+D5fyvkkGnXlqvUmpFj+G0Bem9GRglg1pymB
+# wPILPKlbIRC6J/Y/ZTDiskHUSoIZu3bKAj9gCvAnvYs1HMJpooHLBdPWVjhz5W0D
+# imNhP1/9OwE99iwofZW7kUiVRKXdGn1sUIoR8xt2+eva3I19vGQeXQw2JSQzxH0x
+# Sr7413gqSXYUnkpH6o4iIDLMJBIlSGu0+5xkYRjKonjCOG1+oywsyAC8uuCsYhwD
+# NkMvjv4tPunPG4VJrNlOVa9yMlMcRsBH+48ABItbGvSJDQuUwF93mhcKUVAJHF8b
+# 6rE7ntjLhblaMYIdXPma5o26n5XAqIAHcZEa5H9+
 # SIG # End signature block

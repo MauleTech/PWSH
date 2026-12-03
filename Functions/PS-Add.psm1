@@ -146,6 +146,79 @@ Function Add-IEShortcut {
 
 }
 
+Function Add-PathEntry {
+	<#
+	.SYNOPSIS
+		Adds a folder to the system or user PATH without breaking existing entries.
+	.DESCRIPTION
+		Reads PATH straight from the registry without expanding it, so entries such as
+		%SystemRoot%\system32 keep their variables, and writes it back as REG_EXPAND_SZ.
+		[Environment]::GetEnvironmentVariable('Path', 'Machine') returns the expanded text,
+		and writing that back replaces every %VARIABLE% with a fixed path for good.
+
+		The folder is not added again if PATH already has it (compared case-insensitively,
+		ignoring a trailing backslash, with variables expanded). Empty entries are dropped.
+		Running programs are notified, and the current session's PATH is updated too.
+	.PARAMETER Path
+		Folder to add. Must not contain a semicolon.
+	.PARAMETER Scope
+		Machine (default, needs admin) or User.
+	.EXAMPLE
+		Add-PathEntry -Path 'C:\IT\ClaudeCode'
+	.EXAMPLE
+		Add-PathEntry -Path "$env:USERPROFILE\bin" -Scope User
+	.OUTPUTS
+		System.Boolean. $true if PATH was changed, $false if the folder was already there.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Path,
+		[ValidateSet('Machine', 'User')]
+		[string]$Scope = 'Machine'
+	)
+
+	if ($Path.Contains(';')) { throw "A PATH entry cannot contain ';': $Path" }
+	$Target = [Environment]::ExpandEnvironmentVariables($Path).TrimEnd('\')
+
+	if ($Scope -eq 'Machine') {
+		$Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+	} else {
+		$Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+	}
+	if (-not $Key) { throw "Could not open the $Scope environment key in the registry for writing." }
+
+	$Changed = $false
+	$Present = $false
+	try {
+		$Raw = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+		$Entries = @($Raw -split ';' | Where-Object { $_.Trim() -ne '' })
+		$Existing = @($Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $Target })
+		if ($Existing.Count -gt 0) {
+			Write-Verbose "$Path is already in the $Scope PATH."
+			$Present = $true
+		} elseif ($PSCmdlet.ShouldProcess("$Scope PATH", "Add $Path")) {
+			$Key.SetValue('Path', (($Entries + $Path) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+			$Changed = $true
+		}
+	} finally {
+		$Key.Close()
+	}
+
+	if ($Changed) { Send-EnvironmentChangeBroadcast }
+
+	# Current session (skipped under -WhatIf or when -Confirm was declined)
+	if (-not ($Changed -or $Present)) { return $false }
+	$SessionEntries = @($env:Path -split ';' | Where-Object { $_.Trim() -ne '' })
+	if (-not ($SessionEntries | Where-Object { $_.TrimEnd('\') -eq $Target })) {
+		$env:Path = (($SessionEntries + $Target) -join ';')
+	}
+
+	return $Changed
+}
+
 Function Add-PinToTaskbar {
 	<#
 	.SYNOPSIS

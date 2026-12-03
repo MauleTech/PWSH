@@ -46,120 +46,334 @@ Function Remove-ADStaleComputers {
 function Remove-ClaudeCode {
 	<#
 	.SYNOPSIS
-		Removes Claude Code credentials and/or installation.
+		Signs out of Claude Code, and optionally removes its settings and the installation.
 	.DESCRIPTION
-		By default, removes only the current user's credentials (logout).
-		Use -Full to completely uninstall (requires admin).
+		By default, signs the current user out: runs "claude auth logout", then deletes the
+		user's .credentials.json if it is still there. Settings, session history and memory
+		files are kept. Afterwards "claude auth status" is checked, and a warning is shown if
+		Claude Code still finds a credential (for example ANTHROPIC_API_KEY in the environment).
 
-		Credentials are per-user, so logging out only affects the current account.
-		The system-wide installation remains for other users.
+		-Purge deletes the user's whole Claude Code configuration instead: the .claude folder
+		(settings, session history, memory, credentials) and .claude.json. If CLAUDE_CONFIG_DIR
+		points somewhere else, only the credentials file in that folder is removed.
+
+		-AllUsers also signs out (and with -Purge, wipes) every other user profile on the
+		machine. For other users the credentials file can only be deleted from disk;
+		"claude auth logout" can only run as the signed-in user. Requires admin.
+
+		-Full uninstalls the program (requires admin). It stops if Claude Code is running from
+		$ITFolder\ClaudeCode, then removes that folder, its system PATH entry, the
+		DISABLE_AUTOUPDATER managed setting added by Install-ClaudeCode, and any per-user
+		native install in the current profile (or every profile with -AllUsers). -Full also
+		wipes the current user's configuration, as -Purge does.
+
+		Supports -WhatIf and -Confirm.
 	.PARAMETER Full
 		Completely uninstall Claude Code (requires admin).
-		Removes program files, PATH entry, and current user credentials.
+	.PARAMETER Purge
+		Delete settings, history and memory as well as credentials.
+	.PARAMETER AllUsers
+		Apply the sign-out (and -Purge or -Full cleanup) to every user profile (requires admin).
 	.PARAMETER Force
-		Skip confirmation prompts.
+		Skip the confirmation prompt for -Full and -AllUsers.
 	.EXAMPLE
 		Remove-ClaudeCode
-		# Removes credentials for current user only
+		# Signs the current user out, keeping their settings
+	.EXAMPLE
+		Remove-ClaudeCode -Purge
+		# Signs out and deletes the current user's Claude Code settings and history
+	.EXAMPLE
+		Remove-ClaudeCode -AllUsers -WhatIf
+		# Shows which credentials files would be deleted across all profiles
 	.EXAMPLE
 		Remove-ClaudeCode -Full
 		# Complete uninstall (admin required)
 	.EXAMPLE
-		Remove-ClaudeCode -Full -Force
-		# Complete uninstall without prompts
+		Remove-ClaudeCode -Full -AllUsers -Purge -Force
+		# Complete uninstall, wiping Claude Code data from every profile, without prompts
 	.NOTES
 		Run this when done using Claude Code on a client machine.
+		Reference: https://code.claude.com/docs/en/setup#uninstall-claude-code
 	#>
-	[CmdletBinding()]
+	[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 	param(
 		[switch]$Full,
+		[switch]$Purge,
+		[switch]$AllUsers,
 		[switch]$Force
 	)
 
-	# Paths
-	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
-	$ClaudeFolder = "$Global:ITFolder\ClaudeCode"
-	$ClaudeExe = "$ClaudeFolder\claude.exe"
-	$ClaudeConfig = "$env:USERPROFILE\.claude"
-	$ClaudeJson = "$env:USERPROFILE\.claude.json"
+	$Paths = Get-ClaudeCodePath
+	$ClaudeFolder = $Paths.ClaudeFolder
+
+	if (($Full -or $AllUsers) -and -not (Test-IsAdmin)) {
+		Write-Host "[!] Administrator privileges required for -Full or -AllUsers." -ForegroundColor Red
+		Write-Host "    Run PowerShell as Administrator and try again, or run without them to sign out only yourself." -ForegroundColor Yellow
+		return
+	}
+
+	if ($Full) {
+		$Running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$ClaudeFolder\*" })
+		if ($Running.Count -gt 0) {
+			Write-Host "[!] Claude Code is running from $ClaudeFolder (PID $($Running.Id -join ', '))." -ForegroundColor Red
+			Write-Host "    Close every Claude Code session on this machine and try again." -ForegroundColor Yellow
+			return
+		}
+	}
+
+	if (($Full -or $AllUsers) -and -not $Force -and -not $WhatIfPreference) {
+		$What = @()
+		if ($Full) { $What += "uninstall Claude Code from this machine" }
+		if ($AllUsers) {
+			if ($Purge) { $What += "delete Claude Code settings, history and credentials from EVERY user profile" } else { $What += "delete Claude Code credentials from EVERY user profile" }
+		}
+		if (-not $PSCmdlet.ShouldContinue("This will $($What -join ' and ').", 'Remove Claude Code')) {
+			Write-Host "Cancelled. Nothing was changed." -ForegroundColor Yellow
+			return
+		}
+	}
+
+	# Removes one file or folder, then checks it is really gone before reporting success.
+	# Returns $null if there was nothing to remove (or -WhatIf), else $true or $false.
+	$RemoveItem = {
+		param([string]$Target, [string]$Label)
+		if (-not (Test-Path -LiteralPath $Target)) { return $null }
+		if (-not $PSCmdlet.ShouldProcess($Target, "Remove $Label")) { return $null }
+		if (-not (Remove-DirectoryTree -Path $Target -Confirm:$false)) {
+			Write-Host " [!] Could not remove $Label ($Target)" -ForegroundColor Red
+			return $false
+		}
+		Write-Host " [OK] Removed $Label ($Target)" -ForegroundColor Green
+		return $true
+	}
+
+	# Signs out (or with $DoPurge, wipes) one profile. Returns $true if anything was found.
+	$ClearProfile = {
+		param($ProfilePaths, [bool]$DoPurge, [string]$Who)
+		$Results = @()
+		$Results += & $RemoveItem $ProfilePaths.CredentialsFile "credentials for $Who"
+		if ($DoPurge) {
+			$Results += & $RemoveItem $ProfilePaths.DefaultConfigFolder ".claude folder for $Who"
+			$Results += & $RemoveItem $ProfilePaths.ConfigJson ".claude.json for $Who"
+			if ($ProfilePaths.ConfigFolder -ne $ProfilePaths.DefaultConfigFolder) {
+				Write-Host " [-] CLAUDE_CONFIG_DIR points to $($ProfilePaths.ConfigFolder); only its credentials file was removed." -ForegroundColor Yellow
+			}
+		}
+		return (@($Results | Where-Object { $null -ne $_ }).Count -gt 0)
+	}
 
 	Write-Host "`n=== Removing Claude Code ===" -ForegroundColor Cyan
 
-	# Try to logout via CLI first
-	if (Test-Path $ClaudeExe) {
-		if ($env:Path -notlike "*$ClaudeFolder*") { $env:Path = "$env:Path;$ClaudeFolder" }
-		Write-Host "Running logout command..." -ForegroundColor Gray
-		try { & $ClaudeExe auth logout 2>$null } catch { }
+	# Sign the current user out through the CLI first, while claude.exe is still here
+	$LogoutExe = @($Paths.ClaudeExe, $Paths.UserBinExe) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+	if ($LogoutExe -and $PSCmdlet.ShouldProcess($env:USERNAME, 'claude auth logout')) {
+		Write-Host "Running claude auth logout..." -ForegroundColor Gray
+		try { & $LogoutExe auth logout 2>$null | Out-Host } catch { Write-Verbose "claude auth logout failed: $_" }
 	}
 
-	# Remove user credentials
-	$CredsRemoved = $false
-	if (Test-Path $ClaudeConfig) {
-		Remove-Item -Path $ClaudeConfig -Recurse -Force -ErrorAction SilentlyContinue
-		Write-Host " [OK] Removed credentials folder (.claude)" -ForegroundColor Green
-		$CredsRemoved = $true
-	}
-	if (Test-Path $ClaudeJson) {
-		Remove-Item -Path $ClaudeJson -Force -ErrorAction SilentlyContinue
-		Write-Host " [OK] Removed config file (.claude.json)" -ForegroundColor Green
-		$CredsRemoved = $true
+	# Current user's credentials file
+	$Found = & $ClearProfile $Paths $false $env:USERNAME
+	if (-not $Found -and -not $WhatIfPreference) {
+		Write-Host " [-] No Claude Code credentials left on disk for $env:USERNAME" -ForegroundColor Gray
 	}
 
-	if (-not $CredsRemoved) {
-		Write-Host " [-] No credentials found for current user" -ForegroundColor Yellow
-	}
-
-	# Full uninstall
-	if ($Full) {
-		# Check admin
-		$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-		$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-		if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-			Write-Host "`n[!] Administrator privileges required for full uninstall." -ForegroundColor Red
-			Write-Host "    Run PowerShell as Administrator and try again." -ForegroundColor Yellow
-			Write-Host "    Credentials for current user have been removed." -ForegroundColor Gray
-			return
+	# Check that Claude Code no longer finds a credential for this user. This runs before
+	# any purge, since starting claude may recreate its configuration files.
+	if ($LogoutExe -and -not $WhatIfPreference -and (Test-Path -LiteralPath $LogoutExe)) {
+		try {
+			$AuthJson = (& $LogoutExe auth status 2>$null | Out-String)
+			if ($LASTEXITCODE -eq 0) {
+				$Method = $null
+				try { $Method = ($AuthJson | ConvertFrom-Json -ErrorAction Stop).authMethod } catch { }
+				Write-Host " [!] Claude Code still finds a credential for $env:USERNAME (method: $Method)." -ForegroundColor Yellow
+				Write-Host "     Check for ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN in the environment." -ForegroundColor Yellow
+			} else {
+				Write-Host " [OK] $env:USERNAME is signed out" -ForegroundColor Green
+			}
+		} catch {
+			Write-Verbose "claude auth status failed: $_"
 		}
+	}
 
-		# Confirm unless forced
-		if (-not $Force) {
-			$confirm = Read-Host "`nCompletely remove Claude Code from this machine? (Y/N)"
-			if ($confirm -ne "Y" -and $confirm -ne "y") {
-				Write-Host "Cancelled. Credentials removed, program still installed." -ForegroundColor Yellow
-				return
+	# Then the rest of the current user's configuration
+	if ($Purge -or $Full) {
+		$null = & $ClearProfile $Paths $true $env:USERNAME
+	}
+
+	# Every other profile on the machine
+	$OtherProfiles = @()
+	if ($AllUsers) {
+		$OtherProfiles = @(Get-ChildItem -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue |
+			Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-' } |
+			ForEach-Object { $_.GetValue('ProfileImagePath') } |
+			Where-Object { $_ -and (Test-Path -LiteralPath $_) -and ($_.TrimEnd('\') -ne $env:USERPROFILE.TrimEnd('\')) })
+
+		foreach ($ProfilePath in $OtherProfiles) {
+			$Who = Split-Path -Path $ProfilePath -Leaf
+			$ProfilePaths = Get-ClaudeCodePath -UserProfilePath $ProfilePath
+			$null = & $ClearProfile $ProfilePaths ([bool]$Purge) $Who
+		}
+		Write-Host " [OK] Checked $($OtherProfiles.Count) other user profile(s)" -ForegroundColor Green
+	}
+
+	if ($Full) {
+		$null = & $RemoveItem $ClaudeFolder 'program folder'
+
+		if ($PSCmdlet.ShouldProcess('System PATH', "Remove $ClaudeFolder")) {
+			if (Remove-PathEntry -Path $ClaudeFolder -Scope Machine -Confirm:$false) {
+				Write-Host " [OK] Removed from system PATH" -ForegroundColor Green
 			}
 		}
 
-		# Remove program folder
-		if (Test-Path $ClaudeFolder) {
-			Remove-Item -Path $ClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue
-			Write-Host " [OK] Removed program folder ($ClaudeFolder)" -ForegroundColor Green
+		if ((Test-Path -LiteralPath $Paths.ManagedSettingsFile) -and $PSCmdlet.ShouldProcess($Paths.ManagedSettingsFile, 'Remove DISABLE_AUTOUPDATER')) {
+			if (Set-ClaudeCodeAutoUpdate -State Enabled -Confirm:$false) {
+				Write-Host " [OK] Removed DISABLE_AUTOUPDATER from managed settings" -ForegroundColor Green
+			}
 		}
 
-		# Remove from system PATH
-		$currentPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-		if ($currentPath -like "*$ClaudeFolder*") {
-			$newPath = ($currentPath -split ";" | Where-Object { $_ -ne $ClaudeFolder -and $_ -ne "" }) -join ";"
-			[Environment]::SetEnvironmentVariable("Path", $newPath, "Machine")
-			Write-Host " [OK] Removed from system PATH" -ForegroundColor Green
+		# Per-user native installs (the current profile, plus every profile with -AllUsers)
+		foreach ($ProfilePath in (@($env:USERPROFILE) + $OtherProfiles)) {
+			if ($PSCmdlet.ShouldProcess($ProfilePath, 'Remove per-user Claude Code install')) {
+				$null = Remove-ClaudeCodeUserInstall -UserProfilePath $ProfilePath -Confirm:$false
+			}
 		}
 
-		# Clean up any user-local installs too
-		$UserClaudeFolder = "$env:LOCALAPPDATA\Programs\claude-code"
-		$UserClaudeExe = "$env:LOCALAPPDATA\Microsoft\WindowsApps\claude.exe"
-		if (Test-Path $UserClaudeFolder) {
-			Remove-Item -Path $UserClaudeFolder -Recurse -Force -ErrorAction SilentlyContinue
-			Write-Host " [OK] Removed user-local install" -ForegroundColor Green
+		if ($WhatIfPreference) {
+			Write-Host "`nWhatIf: nothing was removed." -ForegroundColor Gray
+		} elseif (Test-Path -LiteralPath $ClaudeFolder) {
+			Write-Host "`n[!] Uninstall incomplete: $ClaudeFolder is still present." -ForegroundColor Red
+		} else {
+			Write-Host "`nClaude Code completely uninstalled." -ForegroundColor Green
 		}
-		if (Test-Path $UserClaudeExe) {
-			Remove-Item -Path $UserClaudeExe -Force -ErrorAction SilentlyContinue
-		}
-
-		Write-Host "`nClaude Code completely uninstalled." -ForegroundColor Green
 	} else {
-		Write-Host "`nCredentials removed. Program still installed for other users." -ForegroundColor Green
-		Write-Host "For full uninstall, run: Remove-ClaudeCode -Full (as admin)" -ForegroundColor Gray
+		if (Test-Path -LiteralPath $Paths.ClaudeExe) {
+			Write-Host "`nSigned out. Program still installed for other users." -ForegroundColor Green
+			Write-Host "For full uninstall, run: Remove-ClaudeCode -Full (as admin)" -ForegroundColor Gray
+		} else {
+			Write-Host "`nSigned out." -ForegroundColor Green
+		}
 	}
+}
+
+function Remove-ClaudeCodeUserInstall {
+	<#
+	.SYNOPSIS
+		Removes a per-user native Claude Code install from a user profile.
+	.DESCRIPTION
+		The official installer puts claude.exe in %USERPROFILE%\.local\bin and its versions in
+		%USERPROFILE%\.local\share\claude. Install-ClaudeCode copies claude.exe to the
+		system-wide folder and then calls this to remove the per-user copy, and
+		Remove-ClaudeCode -Full calls it during uninstall. Older per-user locations
+		(%LOCALAPPDATA%\Programs\claude-code and the WindowsApps claude.exe) are removed too.
+
+		If removing claude.exe leaves .local\bin empty, the folder is removed and, for the
+		current user, its entry is removed from the user PATH. Settings and credentials are
+		not touched.
+	.PARAMETER UserProfilePath
+		Profile folder to clean. Defaults to the current user's profile.
+	.EXAMPLE
+		Remove-ClaudeCodeUserInstall
+	.EXAMPLE
+		Remove-ClaudeCodeUserInstall -UserProfilePath 'C:\Users\jsmith'
+	.OUTPUTS
+		System.Boolean. $true if everything found was removed.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[ValidateNotNullOrEmpty()]
+		[string]$UserProfilePath = $env:USERPROFILE
+	)
+
+	$Paths = Get-ClaudeCodePath -UserProfilePath $UserProfilePath
+	$AllRemoved = $true
+
+	foreach ($Item in @($Paths.UserBinExe, $Paths.UserShareFolder, $Paths.LegacyUserFolder, $Paths.LegacyUserExe)) {
+		if (-not (Test-Path -LiteralPath $Item)) { continue }
+		if (-not $PSCmdlet.ShouldProcess($Item, 'Remove')) { continue }
+		if (-not (Remove-DirectoryTree -Path $Item -Confirm:$false)) {
+			Write-Host " [!] Could not remove $Item" -ForegroundColor Red
+			$AllRemoved = $false
+		} else {
+			Write-Verbose "Removed $Item"
+		}
+	}
+
+	# Drop ~\.local\bin if claude.exe was the only thing in it
+	$BinFolder = $Paths.UserBinFolder
+	if ((Test-Path -LiteralPath $BinFolder) -and -not (Get-ChildItem -LiteralPath $BinFolder -Force -ErrorAction SilentlyContinue)) {
+		if ($PSCmdlet.ShouldProcess($BinFolder, 'Remove empty folder')) {
+			Remove-Item -LiteralPath $BinFolder -Force -ErrorAction SilentlyContinue
+		}
+	}
+
+	# The user PATH lives in HKCU, so only the current user's can be cleaned here
+	if ($Paths.IsCurrentUser -and -not (Test-Path -LiteralPath $BinFolder)) {
+		$null = Remove-PathEntry -Path $BinFolder -Scope User
+	}
+
+	return $AllRemoved
+}
+
+Function Remove-DirectoryTree {
+	<#
+	.SYNOPSIS
+		Deletes a file or folder tree without following junctions or symbolic links.
+	.DESCRIPTION
+		Windows PowerShell 5.1's Remove-Item -Recurse can follow a directory junction and
+		delete the contents of the folder it points to. When an administrator cleans up a
+		folder a standard user can write to (another user's profile, or a folder under
+		$ITFolder), that user could plant a junction to a system folder and have it wiped.
+
+		This walks the tree itself. A junction or symbolic link is removed as a link (a
+		non-recursive delete), and whatever it points to is never entered. Read-only folders
+		and files are made writable so they can be deleted.
+	.PARAMETER Path
+		File or folder to delete.
+	.EXAMPLE
+		Remove-DirectoryTree -Path "$env:USERPROFILE\.claude"
+	.EXAMPLE
+		if (-not (Remove-DirectoryTree -Path 'C:\IT\ClaudeCode')) { Write-Host "Could not remove it." -ForegroundColor Red }
+	.OUTPUTS
+		System.Boolean. $true if the path no longer exists.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Path
+	)
+
+	if (-not (Test-Path -LiteralPath $Path)) { return $true }
+	if (-not $PSCmdlet.ShouldProcess($Path, 'Remove without following links')) { return $false }
+
+	$ReparsePoint = [System.IO.FileAttributes]::ReparsePoint
+	$ReadOnly = [System.IO.FileAttributes]::ReadOnly
+
+	function Remove-TreeNode {
+		param([System.IO.FileSystemInfo]$Node)
+		$IsLink = (($Node.Attributes -band $ReparsePoint) -eq $ReparsePoint)
+		try {
+			if (-not $IsLink -and (($Node.Attributes -band $ReadOnly) -eq $ReadOnly)) {
+				$Node.Attributes = $Node.Attributes -bxor $ReadOnly
+			}
+			if ($Node -is [System.IO.DirectoryInfo]) {
+				if (-not $IsLink) {
+					foreach ($Child in @($Node.GetFileSystemInfos())) { Remove-TreeNode -Node $Child }
+				}
+				# Non-recursive: for a junction or directory symbolic link this removes only the link
+				[System.IO.Directory]::Delete($Node.FullName, $false)
+			} else {
+				[System.IO.File]::Delete($Node.FullName)
+			}
+		} catch {
+			Write-Verbose "Could not remove $($Node.FullName): $_"
+		}
+	}
+
+	Remove-TreeNode -Node (Get-Item -LiteralPath $Path -Force)
+	return (-not (Test-Path -LiteralPath $Path))
 }
 
 Function Remove-DuplicateFiles {
@@ -570,6 +784,76 @@ function Remove-OrphanedInstallerFiles {
     }
 
     Write-Host ""
+}
+
+Function Remove-PathEntry {
+	<#
+	.SYNOPSIS
+		Removes a folder from the system or user PATH without breaking other entries.
+	.DESCRIPTION
+		Reads PATH straight from the registry without expanding it, so other entries keep
+		their %VARIABLE% references, removes every entry matching the folder (compared
+		case-insensitively, ignoring a trailing backslash, with variables expanded), and
+		writes it back as REG_EXPAND_SZ. Empty entries are dropped. Running programs are
+		notified, and the folder is removed from the current session's PATH too.
+	.PARAMETER Path
+		Folder to remove.
+	.PARAMETER Scope
+		Machine (default, needs admin) or User.
+	.EXAMPLE
+		Remove-PathEntry -Path 'C:\IT\ClaudeCode'
+	.EXAMPLE
+		Remove-PathEntry -Path "$env:USERPROFILE\.local\bin" -Scope User
+	.OUTPUTS
+		System.Boolean. $true if PATH was changed, $false if the folder was not in it.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Path,
+		[ValidateSet('Machine', 'User')]
+		[string]$Scope = 'Machine'
+	)
+
+	$Target = [Environment]::ExpandEnvironmentVariables($Path).TrimEnd('\')
+
+	if ($Scope -eq 'Machine') {
+		$Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+	} else {
+		$Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+	}
+	if (-not $Key) { throw "Could not open the $Scope environment key in the registry for writing." }
+
+	$Changed = $false
+	$Absent = $false
+	try {
+		$Raw = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+		$Entries = @($Raw -split ';' | Where-Object { $_.Trim() -ne '' })
+		$Kept = @($Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $Target })
+		if ($Kept.Count -eq $Entries.Count) {
+			Write-Verbose "$Path is not in the $Scope PATH."
+			$Absent = $true
+		} elseif ($PSCmdlet.ShouldProcess("$Scope PATH", "Remove $Path")) {
+			if ($Kept.Count -eq 0 -and $Scope -eq 'User') {
+				$Key.DeleteValue('Path', $false)
+			} else {
+				$Key.SetValue('Path', ($Kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+			}
+			$Changed = $true
+		}
+	} finally {
+		$Key.Close()
+	}
+
+	if ($Changed) { Send-EnvironmentChangeBroadcast }
+
+	# Current session (skipped under -WhatIf or when -Confirm was declined)
+	if (-not ($Changed -or $Absent)) { return $false }
+	$env:Path = ((@($env:Path -split ';') | Where-Object { $_.Trim() -ne '' -and $_.TrimEnd('\') -ne $Target }) -join ';')
+
+	return $Changed
 }
 
 Function Remove-PathForcefully {

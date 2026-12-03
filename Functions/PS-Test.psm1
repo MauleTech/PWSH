@@ -300,6 +300,83 @@ Function Test-SmtpRelay {
 	}
 }
 
+Function Test-IsAdmin {
+	<#
+	.SYNOPSIS
+		Returns $true when the current PowerShell session is running elevated.
+	.DESCRIPTION
+		Checks whether the current Windows identity is in the built-in Administrators role.
+		With UAC on, this is only $true in a "Run as Administrator" session.
+	.EXAMPLE
+		Test-IsAdmin
+	.EXAMPLE
+		if (-not (Test-IsAdmin)) { Write-Host "Run PowerShell as Administrator." -ForegroundColor Red; return }
+	#>
+	[CmdletBinding()]
+	[OutputType([bool])]
+	param()
+
+	$Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+	return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+Function Test-ClaudeCodeSignature {
+	<#
+	.SYNOPSIS
+		Checks that a claude.exe file carries a valid Authenticode signature from Anthropic.
+	.DESCRIPTION
+		Anthropic signs the Windows claude.exe as "Anthropic, PBC". This checks that the
+		signature is valid (trusted chain, file unchanged since signing) and that the signing
+		certificate's subject names Anthropic, PBC as its CN or O. Install-ClaudeCode runs it
+		on the downloaded file and again on the copy in $ITFolder\ClaudeCode.
+	.PARAMETER Path
+		Path to the claude.exe file to check.
+	.EXAMPLE
+		Test-ClaudeCodeSignature -Path 'C:\IT\ClaudeCode\claude.exe'
+	.EXAMPLE
+		(Test-ClaudeCodeSignature -Path .\claude.exe).IsValid
+	.NOTES
+		Reference: https://code.claude.com/docs/en/setup#platform-code-signatures
+	.OUTPUTS
+		PSCustomObject with IsValid, Status, Signer and Reason.
+	#>
+	[CmdletBinding()]
+	[OutputType([PSCustomObject])]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Path
+	)
+
+	$Status = $null
+	$Signer = $null
+	$Reason = $null
+
+	if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+		$Reason = "File not found: $Path"
+	} else {
+		$Sig = Get-AuthenticodeSignature -LiteralPath $Path
+		$Status = [string]$Sig.Status
+		if ($Sig.SignerCertificate) { $Signer = $Sig.SignerCertificate.Subject }
+		if ($Status -ne 'Valid') {
+			$Reason = "Signature status is $Status. $($Sig.StatusMessage)"
+		} else {
+			# Format($true) puts each part of the subject on its own line, so a comma inside
+			# another field's value cannot fake a CN or O entry
+			$Fields = $Sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | ForEach-Object { $_.Trim() }
+			$Match = $Fields | Where-Object { $_ -cmatch '^(CN|O)="?Anthropic, PBC"?$' }
+			if (-not $Match) { $Reason = "Signed by an unexpected publisher: $Signer" }
+		}
+	}
+
+	[PSCustomObject]@{
+		IsValid = (-not $Reason)
+		Status  = $Status
+		Signer  = $Signer
+		Reason  = $Reason
+	}
+}
+
 Function Test-PendingReboot {
 	<#
 	.SYNOPSIS

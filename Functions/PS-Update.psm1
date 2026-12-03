@@ -1,34 +1,48 @@
 function Update-ClaudeCode {
 	<#
 	.SYNOPSIS
-		Updates Claude Code to the latest version.
+		Updates the system-wide Claude Code install to the newest version on its channel.
 	.DESCRIPTION
-		Checks for updates and reinstalls Claude Code if a newer version is available.
-		Requires Administrator privileges for system-wide install.
+		Compares the installed version with the newest version on the release channel (from
+		the npm registry) and reinstalls with Install-ClaudeCode -Force when the installed
+		version is older. Versions are compared numerically, so a newer local build is never
+		treated as out of date.
+
+		The channel is the one recorded at install time unless -Channel is given. Passing a
+		different -Channel switches channels; switching from latest to stable can install an
+		older version.
+		Requires Administrator privileges.
 	.PARAMETER Force
-		Update even if already on latest version.
+		Reinstall even if already on the newest version, or if the registry cannot be reached.
 	.PARAMETER Quiet
-		Suppress output, return $true/$false only.
+		Suppress this function's own messages and return only $true/$false. The official
+		installer's output is still shown.
+	.PARAMETER Channel
+		Release channel to update to: latest or stable.
 	.EXAMPLE
 		Update-ClaudeCode
 	.EXAMPLE
 		Update-ClaudeCode -Force
+	.EXAMPLE
+		Update-ClaudeCode -Channel stable
 	.NOTES
 		Requires: Administrator privileges for system-wide update
+	.OUTPUTS
+		System.Boolean. $true if Claude Code is installed and current when the function finishes.
 	#>
 	[CmdletBinding()]
+	[OutputType([bool])]
 	param(
 		[switch]$Force,
-		[switch]$Quiet
+		[switch]$Quiet,
+		[ValidateSet('latest', 'stable')]
+		[string]$Channel
 	)
 
-	# Paths
-	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
-	$ClaudeFolder = "$Global:ITFolder\ClaudeCode"
-	$ClaudeExe = "$ClaudeFolder\claude.exe"
+	$Paths = Get-ClaudeCodePath
+	$ClaudeExe = $Paths.ClaudeExe
 
-	# Check if installed
-	if (-not (Test-Path $ClaudeExe)) {
+	if (-not (Test-Path -LiteralPath $ClaudeExe)) {
 		if (-not $Quiet) {
 			Write-Host "[!] Claude Code is not installed." -ForegroundColor Red
 			Write-Host "    Run Install-ClaudeCode first." -ForegroundColor Yellow
@@ -36,57 +50,44 @@ function Update-ClaudeCode {
 		return $false
 	}
 
-	# Ensure in PATH
-	if ($env:Path -notlike "*$ClaudeFolder*") { $env:Path = "$env:Path;$ClaudeFolder" }
-
-	# Get current version
-	$CurrentVersion = $null
-	try {
-		$CurrentVersion = (& $ClaudeExe --version 2>$null).Trim()
-	} catch { }
-
-	# Get latest version
-	$LatestVersion = $null
-	try {
-		[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-		$npmInfo = Invoke-RestMethod -Uri "https://registry.npmjs.org/@anthropic-ai/claude-code/latest" -UseBasicParsing -ErrorAction SilentlyContinue
-		if ($npmInfo.version) { $LatestVersion = $npmInfo.version }
-	} catch {
-		if (-not $Quiet) {
-			Write-Host "[!] Could not check for updates." -ForegroundColor Yellow
-		}
+	# Without -Channel this compares against the channel saved at install time
+	$Info = Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -TimeoutSec 15
+	$ChannelChanged = $false
+	if ($Channel -and ($Channel -ne $Info.Channel)) {
+		$ChannelChanged = $true
+		$Info = Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -Channel $Channel -TimeoutSec 15
 	}
 
-	# Compare versions
 	$NeedsUpdate = $false
-	if ($Force) {
+	if ($Force -or $ChannelChanged) {
 		$NeedsUpdate = $true
-	} elseif ($CurrentVersion -and $LatestVersion) {
-		if ($CurrentVersion -ne $LatestVersion) {
-			$NeedsUpdate = $true
+	} elseif (-not $Info.Current) {
+		# Cannot read the installed version, so reinstall
+		$NeedsUpdate = $true
+	} elseif (-not $Info.Latest) {
+		if (-not $Quiet) {
+			Write-Host "[!] Could not check for updates (npm registry unreachable). Installed: $($Info.Current)" -ForegroundColor Yellow
+			Write-Host "    Use -Force to reinstall anyway." -ForegroundColor Yellow
 		}
-	} elseif (-not $CurrentVersion) {
-		# Can't determine version, offer update
+		return $false
+	} elseif ($Info.UpdateAvailable) {
 		$NeedsUpdate = $true
 	}
 
 	if (-not $NeedsUpdate) {
 		if (-not $Quiet) {
-			Write-Host "[OK] Claude Code is up to date ($CurrentVersion)" -ForegroundColor Green
+			Write-Host "[OK] Claude Code is up to date ($($Info.Current), $($Info.Channel) channel)" -ForegroundColor Green
 		}
 		return $true
 	}
 
 	if (-not $Quiet) {
 		Write-Host "`n=== Updating Claude Code ===" -ForegroundColor Cyan
-		if ($CurrentVersion) { Write-Host "Current version: $CurrentVersion" -ForegroundColor Gray }
-		if ($LatestVersion) { Write-Host "Latest version:  $LatestVersion" -ForegroundColor Gray }
+		if ($Info.Current) { Write-Host "Current version: $($Info.Current)" -ForegroundColor Gray }
+		if ($Info.Latest) { Write-Host "Latest version:  $($Info.Latest) ($($Info.Channel) channel)" -ForegroundColor Gray }
 	}
 
-	# Check admin for system-wide update
-	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-	$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-	if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+	if (-not (Test-IsAdmin)) {
 		if (-not $Quiet) {
 			Write-Host "[!] Administrator privileges required for update." -ForegroundColor Red
 			Write-Host "    Run PowerShell as Administrator and try again." -ForegroundColor Yellow
@@ -94,18 +95,19 @@ function Update-ClaudeCode {
 		return $false
 	}
 
-	# Run install with force to update
-	$result = Install-ClaudeCode -Force
-
-	if ($result -and -not $Quiet) {
-		# Get new version
-		try {
-			$NewVersion = (& $ClaudeExe --version 2>$null).Trim()
-			Write-Host "Updated to version: $NewVersion" -ForegroundColor Green
-		} catch { }
+	# Write-Host output goes to the information stream (6), so -Quiet can hide it
+	if ($Quiet) {
+		$Result = Install-ClaudeCode -Force -Channel $Info.Channel 6>$null
+	} else {
+		$Result = Install-ClaudeCode -Force -Channel $Info.Channel
 	}
 
-	return $result
+	if ($Result -and -not $Quiet) {
+		$NewVersion = (Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -SkipLatest).Current
+		if ($NewVersion) { Write-Host "Updated to version: $NewVersion" -ForegroundColor Green }
+	}
+
+	return [bool]$Result
 }
 
 Function Update-DellPackages {

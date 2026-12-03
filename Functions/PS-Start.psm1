@@ -44,104 +44,104 @@ function Start-ClaudeCode {
 	.DESCRIPTION
 		Smart launcher for Claude Code:
 		- Installs if not present (requires admin)
-		- Checks for updates and prompts to update
-		- Launches Claude Code
+		- Checks for updates and offers to update (requires admin)
+		- Launches Claude Code in the current folder, passing along any arguments
 
-		Browser will open for authentication if not logged in.
+		Browser will open for authentication if not signed in.
 	.PARAMETER SkipUpdateCheck
 		Skip the update check and launch immediately.
 	.PARAMETER NoLaunch
 		Install/update only, don't launch Claude Code.
+	.PARAMETER ClaudeArguments
+		Arguments passed to claude.exe. Put "--" before any that start with a dash, so
+		PowerShell does not read them as parameters of this function (for example -p would
+		otherwise be taken as a shortened common parameter such as -PipelineVariable).
 	.EXAMPLE
 		Start-ClaudeCode
 	.EXAMPLE
 		Start-ClaudeCode -SkipUpdateCheck
+	.EXAMPLE
+		Start-ClaudeCode "explain this project"
+	.EXAMPLE
+		Start-ClaudeCode -SkipUpdateCheck -- --continue
 	.NOTES
-		When done, run Remove-ClaudeCode to logout from this machine.
+		When done, run Remove-ClaudeCode to sign out on this machine.
 	#>
 	[CmdletBinding()]
 	param(
 		[switch]$SkipUpdateCheck,
-		[switch]$NoLaunch
+		[switch]$NoLaunch,
+		[Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+		[string[]]$ClaudeArguments
 	)
 
-	# Paths
-	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
-	$ClaudeFolder = "$Global:ITFolder\ClaudeCode"
-	$ClaudeExe = "$ClaudeFolder\claude.exe"
+	$Paths = Get-ClaudeCodePath
+	$ClaudeFolder = $Paths.ClaudeFolder
+	$ClaudeExe = $Paths.ClaudeExe
 
-	# Check if installed
-	if (-not (Test-Path $ClaudeExe)) {
+	if (-not (Test-Path -LiteralPath $ClaudeExe)) {
 		Write-Host "`nClaude Code is not installed." -ForegroundColor Yellow
 
-		# Check admin
-		$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-		$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-		if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+		if (-not (Test-IsAdmin)) {
 			Write-Host "[!] Administrator privileges required to install." -ForegroundColor Red
 			Write-Host "    Run PowerShell as Administrator and try again." -ForegroundColor Yellow
 			return
 		}
 
-		$install = Read-Host "Install Claude Code now? (Y/N)"
-		if ($install -eq "Y" -or $install -eq "y") {
-			$result = Install-ClaudeCode
-			if (-not $result) {
-				Write-Host "[!] Installation failed." -ForegroundColor Red
-				return
-			}
-		} else {
+		$Install = Read-Host "Install Claude Code now? (Y/N)"
+		if ($Install -notmatch '^[Yy]') { return }
+		if (-not (Install-ClaudeCode)) {
+			Write-Host "[!] Installation failed." -ForegroundColor Red
 			return
 		}
 	}
 
-	# Ensure in PATH
-	if ($env:Path -notlike "*$ClaudeFolder*") { $env:Path = "$env:Path;$ClaudeFolder" }
+	# Make sure this session can find claude by name
+	$SessionEntries = @($env:Path -split ';' | Where-Object { $_.Trim() -ne '' })
+	if (-not ($SessionEntries | Where-Object { $_.TrimEnd('\') -eq $ClaudeFolder })) {
+		$env:Path = (($SessionEntries + $ClaudeFolder) -join ';')
+	}
 
-	# Check for updates (unless skipped)
 	if (-not $SkipUpdateCheck) {
 		Write-Host "Checking for updates..." -ForegroundColor Gray
+		$Info = Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe
 
-		$CurrentVersion = $null
-		$LatestVersion = $null
-
-		try {
-			$CurrentVersion = (& $ClaudeExe --version 2>$null).Trim()
-		} catch { }
-
-		try {
-			[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-			$npmInfo = Invoke-RestMethod -Uri "https://registry.npmjs.org/@anthropic-ai/claude-code/latest" -UseBasicParsing -ErrorAction SilentlyContinue -TimeoutSec 5
-			if ($npmInfo.version) { $LatestVersion = $npmInfo.version }
-		} catch { }
-
-		if ($CurrentVersion -and $LatestVersion -and $CurrentVersion -ne $LatestVersion) {
-			Write-Host "Update available: $CurrentVersion -> $LatestVersion" -ForegroundColor Yellow
-
-			# Check admin for update
-			$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-			$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-			if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-				$update = Read-Host "Update now? (Y/N)"
-				if ($update -eq "Y" -or $update -eq "y") {
-					Update-ClaudeCode -Force
+		if ($Info.UpdateAvailable) {
+			Write-Host "Update available: $($Info.Current) -> $($Info.Latest) ($($Info.Channel) channel)" -ForegroundColor Yellow
+			if (Test-IsAdmin) {
+				$Update = Read-Host "Update now? (Y/N)"
+				if ($Update -match '^[Yy]') {
+					if (-not (Update-ClaudeCode -Force -Channel $Info.Channel)) {
+						Write-Host "[!] Update failed." -ForegroundColor Red
+					}
 				}
 			} else {
 				Write-Host "Run as Administrator to update." -ForegroundColor Gray
 			}
-		} elseif ($CurrentVersion) {
-			Write-Host "Claude Code is up to date ($CurrentVersion)" -ForegroundColor Green
+		} elseif ($Info.Current -and -not $Info.Latest) {
+			Write-Host "Could not check for updates. Installed version: $($Info.Current)" -ForegroundColor Yellow
+		} elseif ($Info.Current) {
+			Write-Host "Claude Code is up to date ($($Info.Current))" -ForegroundColor Green
 		}
 	}
 
-	# Launch
 	if (-not $NoLaunch) {
+		# A failed update can leave nothing to launch
+		if (-not (Test-Path -LiteralPath $ClaudeExe)) {
+			Write-Host "[!] $ClaudeExe is missing. Run Install-ClaudeCode (as admin)." -ForegroundColor Red
+			return
+		}
+
 		Write-Host "`nLaunching Claude Code..." -ForegroundColor Cyan
-		Write-Host "Browser will open for authentication if not logged in." -ForegroundColor Gray
+		Write-Host "Browser will open for authentication if not signed in." -ForegroundColor Gray
 		Write-Host "When done, run: Remove-ClaudeCode" -ForegroundColor Yellow
 		Write-Host ""
 
-		& $ClaudeExe
+		if ($ClaudeArguments) {
+			& $ClaudeExe @ClaudeArguments
+		} else {
+			& $ClaudeExe
+		}
 	}
 }
 

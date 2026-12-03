@@ -667,6 +667,114 @@ Function Remove-PathForcefully {
 	#>
 }
 
+Function Remove-PinFromTaskbar {
+	<#
+	.SYNOPSIS
+		Removes a taskbar pin that was added with Add-PinToTaskbar.
+	.DESCRIPTION
+		Removes the app's entry from the taskbar layout XML and saves the file, so Windows unpins it at each
+		user's next sign-in. By default the matching shortcut in the All Users Start Menu is deleted too.
+		When the last pin is removed, the layout file and the LockedStartLayout and StartLayoutFile policy
+		values are removed as well. Microsoft does not document whether removing the policy itself unpins
+		apps it already pinned, so remove pins one at a time while others remain if you need a clean unpin.
+	.PARAMETER Name
+		The same name that was given to Add-PinToTaskbar. Example: "MailCraft"
+	.PARAMETER LayoutPath
+		Path to the taskbar layout XML. Default: %ProgramData%\MauleTech\TaskbarLayout.xml
+	.PARAMETER KeepShortcut
+		Leave the Start Menu shortcut in place.
+	.EXAMPLE
+		Remove-PinFromTaskbar -Name "MailCraft"
+		Unpins MailCraft for all users and deletes its All Users Start Menu shortcut.
+	.EXAMPLE
+		Remove-PinFromTaskbar -Name "MailCraft" -KeepShortcut
+		Unpins MailCraft but keeps the shortcut in Start.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Name,
+
+		[ValidateNotNullOrEmpty()]
+		[string]$LayoutPath = "$env:ProgramData\MauleTech\TaskbarLayout.xml",
+
+		[switch]$KeepShortcut
+	)
+
+	if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+		Write-Host "The name '$Name' contains characters that are not allowed in a file name." -ForegroundColor Red
+		return
+	}
+
+	$isElevated = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+	if (-not $isElevated) {
+		Write-Host "Remove-PinFromTaskbar must be run as administrator." -ForegroundColor Red
+		return
+	}
+
+	$LayoutPath = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($LayoutPath))
+	$linkPathForXml = "%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs\$Name.lnk"
+	$shortcutPath = Join-Path -Path $env:ProgramData -ChildPath "Microsoft\Windows\Start Menu\Programs\$Name.lnk"
+	$policyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+
+	if (-not (Test-Path -LiteralPath $LayoutPath -PathType Leaf)) {
+		Write-Host "Layout file not found: $LayoutPath" -ForegroundColor Yellow
+	} else {
+		$readerSettings = New-Object System.Xml.XmlReaderSettings
+		$readerSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+		$readerSettings.XmlResolver = $null
+		$xml = New-Object System.Xml.XmlDocument
+		$xml.XmlResolver = $null
+		try {
+			$reader = [System.Xml.XmlReader]::Create($LayoutPath, $readerSettings)
+			try { $xml.Load($reader) } finally { $reader.Dispose() }
+		} catch {
+			Write-Host "Could not read the layout file '$LayoutPath': $($_.Exception.Message)" -ForegroundColor Red
+			return
+		}
+
+		$nsMgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+		$nsMgr.AddNamespace('tb', 'http://schemas.microsoft.com/Start/2014/TaskbarLayout')
+		$matched = @($xml.SelectNodes('//tb:DesktopApp', $nsMgr) | Where-Object { $_.GetAttribute('DesktopApplicationLinkPath') -ieq $linkPathForXml })
+
+		if ($matched.Count -eq 0) {
+			Write-Host "'$Name' is not in the taskbar layout." -ForegroundColor Yellow
+		} else {
+			foreach ($node in $matched) { [void]$node.ParentNode.RemoveChild($node) }
+			$remaining = @($xml.SelectNodes('//tb:DesktopApp | //tb:UWA', $nsMgr)).Count
+
+			if ($remaining -gt 0) {
+				if ($PSCmdlet.ShouldProcess($LayoutPath, "Remove '$Name' from taskbar layout")) {
+					$writerSettings = New-Object System.Xml.XmlWriterSettings
+					$writerSettings.Indent = $true
+					$writerSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+					$writer = [System.Xml.XmlWriter]::Create($LayoutPath, $writerSettings)
+					try { $xml.Save($writer) } finally { $writer.Dispose() }
+					Write-Host "Removed '$Name' from the taskbar layout. It will be unpinned at each user's next sign-in." -ForegroundColor Green
+				}
+			} else {
+				if ($PSCmdlet.ShouldProcess($LayoutPath, "Delete layout file and Start Layout policy (no pins left)")) {
+					Remove-Item -LiteralPath $LayoutPath -Force
+					$policy = Get-ItemProperty -LiteralPath $policyKey -ErrorAction SilentlyContinue
+					if ($policy -and $policy.StartLayoutFile -and ([Environment]::ExpandEnvironmentVariables($policy.StartLayoutFile) -ieq $LayoutPath)) {
+						Remove-ItemProperty -LiteralPath $policyKey -Name 'StartLayoutFile', 'LockedStartLayout' -ErrorAction SilentlyContinue
+						Write-Host "Removed the Start Layout policy values." -ForegroundColor Green
+					}
+					Write-Host "That was the last pin, so the layout file was deleted. If the icon stays on a user's taskbar, they can unpin it themselves." -ForegroundColor Yellow
+				}
+			}
+		}
+	}
+
+	if (-not $KeepShortcut -and (Test-Path -LiteralPath $shortcutPath)) {
+		if ($PSCmdlet.ShouldProcess($shortcutPath, "Delete shortcut")) {
+			Remove-Item -LiteralPath $shortcutPath -Force
+			Write-Host "Deleted shortcut: $shortcutPath" -ForegroundColor Green
+		}
+	}
+}
+
 Function Remove-StaleObjects {
 <#
 	.SYNOPSIS

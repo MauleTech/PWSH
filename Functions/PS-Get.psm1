@@ -4565,6 +4565,125 @@ Function Get-SophosConnectStatus {
 	#>
 }
 
+Function Get-TaskbarPinTarget {
+	<#
+	.SYNOPSIS
+		Works out which account a taskbar pin applies to, and where its policy, layout file and shortcut belong.
+	.DESCRIPTION
+		Helper for Add-PinToTaskbar and Remove-PinFromTaskbar.
+
+		With -AllUsers, returns the machine policy key (HKLM) and the All Users Start Menu.
+		With -User, finds that account's profile. Accepts "name", "DOMAIN\name" or "AzureAD\name".
+		With neither, targets the account running PowerShell. When that account is SYSTEM (an RMM agent, for
+		example), it targets the user signed in at the console instead.
+
+		If the user's registry hive is not loaded (they are signed out), it is loaded under
+		HKEY_USERS\<SID> and HiveLoaded is set to $true. The caller must then unload it with
+		"reg.exe unload HKU\<SID>" when finished.
+	.PARAMETER User
+		The account to target.
+	.PARAMETER AllUsers
+		Target every user on the computer, including future users.
+	.EXAMPLE
+		Get-TaskbarPinTarget
+		Shows where a pin for the current user would be written.
+	.EXAMPLE
+		Get-TaskbarPinTarget -User "jsmith"
+		Shows where a pin for jsmith would be written. Loads jsmith's registry hive if needed.
+	#>
+	[CmdletBinding()]
+	param(
+		[string]$User,
+
+		[switch]$AllUsers
+	)
+
+	if ($AllUsers) {
+		return [PSCustomObject]@{
+			Scope           = 'AllUsers'
+			UserName        = 'All Users'
+			SID             = $null
+			PolicyKey       = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+			LayoutPath      = Join-Path -Path $env:ProgramData -ChildPath 'MauleTech\TaskbarLayout.xml'
+			StartMenuDir    = Join-Path -Path $env:ProgramData -ChildPath 'Microsoft\Windows\Start Menu\Programs'
+			XmlStartMenuDir = '%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs'
+			HiveLoaded      = $false
+		}
+	}
+
+	# Real user profiles only (local/domain S-1-5-21 and Entra ID S-1-12-1)
+	$profiles = @(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\*' -ErrorAction SilentlyContinue |
+		Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-' })
+
+	# Account name -> profile. Tries the SID lookup first, then the profile folder name.
+	$findProfile = {
+		param([string]$Account)
+		$sid = $null
+		try {
+			$sid = (New-Object System.Security.Principal.NTAccount($Account)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+		} catch {
+			Write-Verbose "Could not translate '$Account' to a SID: $($_.Exception.Message)"
+		}
+		if ($sid) {
+			$match = @($profiles | Where-Object { $_.PSChildName -eq $sid })
+			if ($match.Count -eq 1) { return $match[0] }
+		}
+		$leaf = ($Account -split '\\')[-1]
+		$match = @($profiles | Where-Object { (Split-Path -Path $_.ProfileImagePath -Leaf) -ieq $leaf })
+		if ($match.Count -gt 1) { throw "More than one profile folder matches '$leaf'. Use DOMAIN\name." }
+		if ($match.Count -eq 1) { return $match[0] }
+		throw "No user profile found for '$Account'. The user must have signed in to this computer at least once."
+	}
+
+	$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+	$consoleUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+
+	if ($User) {
+		$userProfile = & $findProfile $User
+	} elseif ($currentSid -eq 'S-1-5-18') {
+		if (-not $consoleUser) {
+			throw "Running as SYSTEM and nobody is signed in at the console. Use -User <name> or -AllUsers."
+		}
+		Write-Verbose "Running as SYSTEM; targeting the console user $consoleUser"
+		$userProfile = & $findProfile $consoleUser
+	} else {
+		$userProfile = @($profiles | Where-Object { $_.PSChildName -eq $currentSid })[0]
+		if (-not $userProfile) { throw "No user profile found for the account running PowerShell." }
+		$runningAs = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+		if ($consoleUser -and $consoleUser -ine $runningAs) {
+			Write-Host "Note: targeting $runningAs (the account running PowerShell), not $consoleUser (signed in at the console). Use -User to pick someone else." -ForegroundColor Yellow
+		}
+	}
+
+	$sid = $userProfile.PSChildName
+	$profilePath = $userProfile.ProfileImagePath
+	$hiveLoaded = $false
+	if (-not (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid")) {
+		$hiveFile = Join-Path -Path $profilePath -ChildPath 'NTUSER.DAT'
+		if (-not (Test-Path -LiteralPath $hiveFile -PathType Leaf)) {
+			throw "Registry hive not found: $hiveFile"
+		}
+		Write-Verbose "Loading registry hive $hiveFile to HKU\$sid"
+		$loadOutput = & reg.exe load "HKU\$sid" "$hiveFile" 2>&1
+		if ($LASTEXITCODE -ne 0) {
+			throw "Could not load the registry hive for $(Split-Path -Path $profilePath -Leaf): $($loadOutput | Out-String)"
+		}
+		$hiveLoaded = $true
+	}
+
+	$startMenuDir = Join-Path -Path $profilePath -ChildPath 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
+	[PSCustomObject]@{
+		Scope           = 'User'
+		UserName        = Split-Path -Path $profilePath -Leaf
+		SID             = $sid
+		PolicyKey       = "Registry::HKEY_USERS\$sid\Software\Policies\Microsoft\Windows\Explorer"
+		LayoutPath      = Join-Path -Path $env:ProgramData -ChildPath "MauleTech\TaskbarLayout-$sid.xml"
+		StartMenuDir    = $startMenuDir
+		XmlStartMenuDir = $startMenuDir
+		HiveLoaded      = $hiveLoaded
+	}
+}
+
 Function Get-ThunderBolt {
 	$Thunderbolt = Get-WmiObject Win32_SystemDriver | Where-Object -Property DisplayName -Like "*Thunder*"
 	If ($Thunderbolt) {

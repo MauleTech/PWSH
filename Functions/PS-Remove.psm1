@@ -951,6 +951,150 @@ Function Remove-PathForcefully {
 	#>
 }
 
+Function Remove-PinFromTaskbar {
+	<#
+	.SYNOPSIS
+		Removes a taskbar pin that was added with Add-PinToTaskbar.
+	.DESCRIPTION
+		Removes the app's entry from the taskbar layout XML and saves the file, so Windows unpins it at the
+		next sign-in. By default the matching Start Menu shortcut is deleted too. Use the same -User or
+		-AllUsers choice that was used with Add-PinToTaskbar; with neither, the current user is targeted.
+
+		When the last pin is removed, the layout file and the LockedStartLayout and StartLayoutFile policy
+		values are removed as well. Microsoft does not document whether removing the policy itself unpins
+		apps it already pinned, so remove pins one at a time while others remain if you need a clean unpin.
+	.PARAMETER Name
+		The same name that was given to Add-PinToTaskbar. Example: "MailCraft"
+	.PARAMETER User
+		Remove the pin for this account instead of the current user.
+	.PARAMETER AllUsers
+		Remove the pin from the all-users (machine) layout.
+	.PARAMETER LayoutPath
+		Use this layout XML file instead of the default in %ProgramData%\MauleTech.
+	.PARAMETER KeepShortcut
+		Leave the Start Menu shortcut in place.
+	.EXAMPLE
+		Remove-PinFromTaskbar -Name "MailCraft"
+		Unpins MailCraft for the current user and deletes their MailCraft Start Menu shortcut.
+	.EXAMPLE
+		Remove-PinFromTaskbar -Name "MailCraft" -User "jsmith"
+		Unpins MailCraft for jsmith.
+	.EXAMPLE
+		Remove-PinFromTaskbar -Name "MailCraft" -AllUsers -KeepShortcut
+		Unpins MailCraft for all users but keeps the shortcut in Start.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'CurrentUser')]
+	param(
+		[Parameter(Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Name,
+
+		[Parameter(Mandatory = $true, ParameterSetName = 'User')]
+		[ValidateNotNullOrEmpty()]
+		[string]$User,
+
+		[Parameter(Mandatory = $true, ParameterSetName = 'AllUsers')]
+		[switch]$AllUsers,
+
+		[string]$LayoutPath,
+
+		[switch]$KeepShortcut
+	)
+
+	if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+		Write-Host "The name '$Name' contains characters that are not allowed in a file name." -ForegroundColor Red
+		return
+	}
+
+	$isElevated = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+	if (-not $isElevated) {
+		Write-Host "Remove-PinFromTaskbar must be run as administrator." -ForegroundColor Red
+		return
+	}
+
+	try {
+		$target = Get-TaskbarPinTarget -User $User -AllUsers:$AllUsers
+	} catch {
+		Write-Host $_.Exception.Message -ForegroundColor Red
+		return
+	}
+
+	try {
+		Write-Host "Removing '$Name' for: $($target.UserName)" -ForegroundColor Cyan
+		if (-not $LayoutPath) { $LayoutPath = $target.LayoutPath }
+		$LayoutPath = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($LayoutPath))
+		$linkPathForXml = "$($target.XmlStartMenuDir)\$Name.lnk"
+		$shortcutPath = Join-Path -Path $target.StartMenuDir -ChildPath "$Name.lnk"
+		$policyKey = $target.PolicyKey
+
+		if (-not (Test-Path -LiteralPath $LayoutPath -PathType Leaf)) {
+			Write-Host "Layout file not found: $LayoutPath" -ForegroundColor Yellow
+		} else {
+			$readerSettings = New-Object System.Xml.XmlReaderSettings
+			$readerSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+			$readerSettings.XmlResolver = $null
+			$xml = New-Object System.Xml.XmlDocument
+			$xml.XmlResolver = $null
+			try {
+				$reader = [System.Xml.XmlReader]::Create($LayoutPath, $readerSettings)
+				try { $xml.Load($reader) } finally { $reader.Dispose() }
+			} catch {
+				Write-Host "Could not read the layout file '$LayoutPath': $($_.Exception.Message)" -ForegroundColor Red
+				return
+			}
+
+			$nsMgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+			$nsMgr.AddNamespace('tb', 'http://schemas.microsoft.com/Start/2014/TaskbarLayout')
+			$matched = @($xml.SelectNodes('//tb:DesktopApp', $nsMgr) | Where-Object { $_.GetAttribute('DesktopApplicationLinkPath') -ieq $linkPathForXml })
+
+			if ($matched.Count -eq 0) {
+				Write-Host "'$Name' is not in the taskbar layout." -ForegroundColor Yellow
+			} else {
+				foreach ($node in $matched) { [void]$node.ParentNode.RemoveChild($node) }
+				$remaining = @($xml.SelectNodes('//tb:DesktopApp | //tb:UWA', $nsMgr)).Count
+
+				if ($remaining -gt 0) {
+					if ($PSCmdlet.ShouldProcess($LayoutPath, "Remove '$Name' from taskbar layout")) {
+						$writerSettings = New-Object System.Xml.XmlWriterSettings
+						$writerSettings.Indent = $true
+						$writerSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+						$writer = [System.Xml.XmlWriter]::Create($LayoutPath, $writerSettings)
+						try { $xml.Save($writer) } finally { $writer.Dispose() }
+						Write-Host "Removed '$Name' from the taskbar layout. It will be unpinned at the next sign-in." -ForegroundColor Green
+					}
+				} else {
+					if ($PSCmdlet.ShouldProcess($LayoutPath, "Delete layout file and Start Layout policy (no pins left)")) {
+						Remove-Item -LiteralPath $LayoutPath -Force
+						$policy = Get-ItemProperty -LiteralPath $policyKey -ErrorAction SilentlyContinue
+						if ($policy -and $policy.StartLayoutFile -and ([Environment]::ExpandEnvironmentVariables($policy.StartLayoutFile) -ieq $LayoutPath)) {
+							Remove-ItemProperty -LiteralPath $policyKey -Name 'StartLayoutFile', 'LockedStartLayout' -ErrorAction SilentlyContinue
+							Write-Host "Removed the Start Layout policy values." -ForegroundColor Green
+						}
+						Write-Host "That was the last pin, so the layout file was deleted. If the icon stays on the taskbar, unpin it by hand." -ForegroundColor Yellow
+					}
+				}
+			}
+		}
+
+		if (-not $KeepShortcut -and (Test-Path -LiteralPath $shortcutPath)) {
+			if ($PSCmdlet.ShouldProcess($shortcutPath, "Delete shortcut")) {
+				Remove-Item -LiteralPath $shortcutPath -Force
+				Write-Host "Deleted shortcut: $shortcutPath" -ForegroundColor Green
+			}
+		}
+	} finally {
+		if ($target.HiveLoaded) {
+			# Registry handles must be released before the hive can be unloaded
+			[GC]::Collect()
+			[GC]::WaitForPendingFinalizers()
+			$null = & reg.exe unload "HKU\$($target.SID)" 2>&1
+			if ($LASTEXITCODE -ne 0) {
+				Write-Host "Could not unload the registry hive HKU\$($target.SID). It will unload at the next restart." -ForegroundColor Yellow
+			}
+		}
+	}
+}
+
 Function Remove-StaleObjects {
 <#
 	.SYNOPSIS
@@ -2319,8 +2463,8 @@ Function Remove-UserProfile {
 # SIG # Begin signature block
 # MIIoCgYJKoZIhvcNAQcCoIIn+zCCJ/cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBKLubAQzs05uS2
-# Zh1lQ71D7p0DCfoHy3l8S8vREZUuG6CCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDgjwtxi0VGj9NO
+# QkhXGVrfFjUs29orF8Lm0zLrxx9U4aCCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -2502,33 +2646,33 @@ Function Remove-UserProfile {
 # MjAyMiBDQS0xAhANpRSGcCSUvHN8LRJjFZTxMA0GCWCGSAFlAwQCAQUAoIGEMBgG
 # CisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcC
 # AQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkEMSIE
-# ION2Rqaj4vkjSHVficZ0UCYv/bJIPC7r7F5+5yxhPMSkMA0GCSqGSIb3DQEBAQUA
-# BIICAGiyR7XSqnSKUi5rcgQbFZYCxZcgQpZdW5ejbgoZba24h2MtC8n2pVDWQ+D1
-# iiJ4vjWM37lsrMJ+D6tUF5tgwOMR76fgstS58WHu3L28SWLKa4ZLS25hIv4KFyvY
-# +8Iq5LulzaMWnTaXAEAtLFuO82FQegJDPJryRBmAnExtp6vmyW/zQucIJecjk4an
-# kwOG1B+BC3wK9a6nLnwseGKCKu5j605D3glXTFajy1Tppt2/OI22UIdZISvpGj5P
-# xn47SNyn5mUs0Qj7A+DmVk+cgswdp3DNoJ1RRIHXokf3ZK/74Va/RBCb9bFrdf3t
-# coX9kwBcvd45kDup5JEY/RnOH6QCdYXe98fLsJzZPS0XhyUHxiPQqiW1+sFCu71t
-# sI3WLFlyvWSNErXtox3bh3iOUy+7Daz2ULU2L5NDqMXXh2zju3S5C8YlOBmHVlde
-# n/M8dxiTiluuww1wxC1Pa7mMI0gCYACXay7zRPMFl11ncnlCSuVAeLOCwC8/YK2B
-# 0T/tZ7hBo0TdTLw0t7AIr3NTZjDfwSS1AJNENAa/gF4w14VxiWdspJL0gFnOjvSj
-# F5ZhAOVogpLvdgdXAhtr9CyhFL6wu3uTMQMiFoMK3b53Dt9D1w1+qBfohzDoXuen
-# vTeVP3qWXlxaaxsetD4eOdBTMQnCFdtchBD+OkTZaqExfZwboYIDJjCCAyIGCSqG
+# IN3vbIyD9ZYE4lw+AA25ntka2sB14cTpxzuJxugPciZwMA0GCSqGSIb3DQEBAQUA
+# BIICAJU8XLbscQ8ttSn1dGVce7HRIviFx6Fkn1M3/ZnSxZJ7ygI9NOVj5msOhDi5
+# nMsX/BnNBZlComFMmEFBDrGJzX7PaN92p+6XdN8psuLtmdJjtvMU3rlmh8+IXP78
+# KQUPP/I5Si130dE+qbz0f90EH7+1hfRbLU5hxo2wc62yoak/BVWG5eyWaXyQBzR7
+# nEZAOfP160IA72AqxoNolpGjSRYPEI3NElBsO8LVUqGhZ+v31UliazHfmTHDD6Cs
+# ppxYTHSfi2gKR97I8LlBa0Qqop23DLTviHRYUN7enqwJL7+pwxT/i5yzW/jPHQsk
+# XJZzdWxtXW5pAi4lZEsemAqgDtTtjkb/uUbb1Q4zNNYgE8MKWrtKJWesfytFf/Gc
+# KOuOnlnNF1mkiLvx2PGbMU8C2YHBHY3SgBgoitMk3YybdUKv8qJ6F/xAVjD6xjvv
+# wrJTayyveljzHaawY4wnRPWGQfaHBbhn3H6bAxWacu2bry+yn/7TF9GvjlFSNNIu
+# fD7jbJnPbZ8Kc+wyjU8YZrJSFYvQsn7nDdcG8Xk6wLXybftBBPb210ZyT4S7ZPOu
+# RlELDD7nW0wSEfLsfJ4ptkgFxHKoOThyuamrmwtKNn+k8GuelSUD9b5IcSjnCl6G
+# BNW43f9F8Qb5v62exZW4YunMcWs4Ryl3gFI+fcTgR9vygXVioYIDJjCCAyIGCSqG
 # SIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRp
 # Z2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVT
 # dGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+RU7bww+P+ZIY
 # NTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJ
-# KoZIhvcNAQkFMQ8XDTI2MTEzMDE3Mjk0NFowLwYJKoZIhvcNAQkEMSIEIE5Elf51
-# cbJdiEIjzuQzS16CgEqar/L0hM0d5P2zmmgnMA0GCSqGSIb3DQEBAQUABIICAFbn
-# ss0gCwQRXJke2ptkOSk5L18eZ3xrI2fgV/nwUzpTREfUFwDyc2NaJNsLbqeOLtTg
-# r6fWdlNThTOI/3kPDwMeVTbq5h6flbjadBXQludOX7Pfsj52bkAhDEdgN96vZSF7
-# um6gM7fAqWVe66NcCI0bz6YhNnxtgvm+VVMUiDJ9wJWVh0QCDnWKITM2wahi0MO+
-# iUXSW7y2sXcGVibrK+Z3S/N6uMQltIk6f+Km94GRPfm2pPqodpSSZ7OC8ep7utIS
-# DtDm56rim9RYsIwYWIeej4NGrO6VB6DsYcd+ucAX+9Qohijdw6ka+OjUB4G8kLQw
-# CyxkJkMgAsuIDxZnjt8AUNEsJhTaw8hY9kMZz9d1FiKD23TxAiACrJzH2waB5TXm
-# SfYhaiE1EZo4jDzHy4tWJmTl5/Gj0qo0NaWZn5uJfOBY2aczYg0NpH1MY57lZMat
-# OODABd2s2zLrGiXFUvKvMwQbEhbP23fzH6C09taBXMJFpGcfiWxiCZGgLNsBwsPo
-# iAYxSIQgL9X3X45LkvWahAP4XkVdYF6/ozfULKHuyOZciSpWJRLjJ2o5nVz7tzaJ
-# 9REpLPhGKRwUMWIfnkXehBOiVhgXrUGO+LSpSGqH1vGFHEyjjnZPk5M9Sr9cs1OB
-# qO1rkNJSK44jy6VxC98Eqd4i+nafmgw9HkA9VfWK
+# KoZIhvcNAQkFMQ8XDTI2MTIwMzIzMDE1OFowLwYJKoZIhvcNAQkEMSIEIA9zQwhj
+# Rdw0oB/nvrWj422jFNC9NtbQ2b6jIBxRb4e4MA0GCSqGSIb3DQEBAQUABIICACTT
+# cpVbmP+75UClmV+TUzPN1XKDJTH2XWNha7knvtV06SvY8i/s7EvrfelIt4e3E1Jo
+# pCAluFUrAqzyZZlf3zIju5G476njW3Ptwxt4I14NUebcwQe+Eu+kdst8LPj+qmCp
+# R6b6ojJ96Ek84i181Nu0xRjZgL/cI+vpI9/AmkW9QHEhYpOmYUOBjZH94nxhLiAf
+# DDO/KlQH76z4mDMe/q9X1fFvSFHL0TahpsbANuhF9gqRQkF2ppxpmKx0qR6tKyVE
+# 5GSWPvxqwnJVaD+TPlMpAq2ILCCYU4Avg6aFy0RdFTwIcSczHLg/hubsNNooiw7H
+# 4KoYsc5SF9/Y0AVkqZbBwXE60LegKXTbt7Hw/s4RtjGDHP/46b861eSXTOtvCjUy
+# 7ZzBLuafn3NolfXatscaSiAk/GBLndBmgVSJ8wzxNHBSTyIKddozzjxWRCPCwhCX
+# 7+oyIJuWCfnAD1LG0Eo+RJUCVmn/QriPyi6u+6nXJktGLb9eyIAZuqqIm5oOkHbI
+# 7p5ODnriiZkkMz48wm2p7Fp3rIziwie6tremmPlbv5UidkRVv76sTHGA1AVaKUcg
+# dj9SPCwNdUV4h1tL1gWhlZ/HdhAghI60PiqbvLaCD4MKjc1izEG/r88J6/xvA0/b
+# Fn0VJGAmivrjhp1U0rGTeaDTbh2PhljZ/Sq+bGKX
 # SIG # End signature block

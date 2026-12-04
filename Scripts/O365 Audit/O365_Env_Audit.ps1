@@ -108,19 +108,19 @@ Function O365Audit {
 	Audit what is set/not set
 	On Demand Audits
 	Audit to Reports/Dashboard
-	Script Location – Knowledgebase
+	Script Location - Knowledgebase
 	IT Glue Document
 	Git Hub script locations
 	Settings we want to set O365
 	Standards
-+	Enable Audit Logs – set 365 days - https://o365reports.com/2020/01/21/enable-mailbox-auditing-in-office-365-powershell/#Enable-Mailbox-Auditing-by-Default
++	Enable Audit Logs - set 365 days - https://o365reports.com/2020/01/21/enable-mailbox-auditing-in-office-365-powershell/#Enable-Mailbox-Auditing-by-Default
 	MFA Confirmation
 	Block Basic Auth
 	Deleted Items Retention to max (30 day)
 	Disables all shared mailbox sign-in?
 	Alerting and Reporting
 	Periodic confirmation that standards stay set
-	Logins – Foreign Country, Excessive Failure
+	Logins - Foreign Country, Excessive Failure
 	Forward to External Addresses
 	Deleted item deletion
 	Auto-move/delete rules
@@ -138,7 +138,7 @@ $OrgConfig = Get-OrganizationConfig
 $OrgName = $OrgConfig.DisplayName
 
 Function O365-AuditSettings {
-	Write-Host "Enable Audit Logs – set 365 days"
+	Write-Host "Enable Audit Logs - set 365 days"
 	Write-Host "Checking Mailbox Audit Settings"
 	$OrgAuditDisabled = $OrgConfig.AuditDisabled
 	$MailboxesAuditBypassed = Get-MailboxAuditBypassAssociation -ResultSize Unlimited | Select Identity,WhenCreated,AuditBypassEnabled | Where {$_.AuditBypassEnabled -eq $True}
@@ -166,10 +166,10 @@ Function O365-AuditSettings {
 			}
 			Until ($Answer -match 'y' -or $Answer -match 'n')
 			If ($Answer -match 'y') {
-				Write-Host "[GOOD] Enabling auditing on all of these accounts with the command: Set-MailboxAuditBypassAssociation –Identity <Identity> -AuditBypassEnabled $false"
-				$MailboxesAuditBypassed | ForEach-Object {Set-MailboxAuditBypassAssociation –Identity $_.Identity -AuditBypassEnabled $false}
+				Write-Host "[GOOD] Enabling auditing on all of these accounts with the command: Set-MailboxAuditBypassAssociation -Identity <Identity> -AuditBypassEnabled $false"
+				$MailboxesAuditBypassed | ForEach-Object {Set-MailboxAuditBypassAssociation -Identity $_.Identity -AuditBypassEnabled $false}
 			} Else {
-				Write-Host "[INFORM] If you wish to enable auditing on any of these accounts, use the command:`n`tSet-MailboxAuditBypassAssociation –Identity <Identity> -AuditBypassEnabled $false"
+				Write-Host "[INFORM] If you wish to enable auditing on any of these accounts, use the command:`n`tSet-MailboxAuditBypassAssociation -Identity <Identity> -AuditBypassEnabled $false"
 			}
 		} Else {
 			Write-Host "[GOOD] No users have a bypass enabled."
@@ -187,10 +187,10 @@ Function O365-AuditSettings {
 		}
 		Until ($Answer -match 'y' -or $Answer -match 'n')
 		If ($Answer -match 'y') {
-			Write-Host "[GOOD] Extending the audit age limit to 365 days on all of these accounts with the command:`n`tSet-Mailbox –Identity <Identity> –AuditLogAgeLimit 365"
-			$ShortAuditAgeMailboxes | ForEach-Object {Set-Mailbox –Identity $_.Identity –AuditLogAgeLimit 365}#;$newMailbox = Get-Mailbox -Identity "$_.Identity" | Select Identity,AuditEnabled,AuditLogAgeLimit; Write-Host "$($newMailbox.Identity) has now been set to an age limit of $(($newMailbox.AuditLogAgeLimit).Split(".")[0]) days"; $newMailbox = $Null}
+			Write-Host "[GOOD] Extending the audit age limit to 365 days on all of these accounts with the command:`n`tSet-Mailbox -Identity <Identity> -AuditLogAgeLimit 365"
+			$ShortAuditAgeMailboxes | ForEach-Object {Set-Mailbox -Identity $_.Identity -AuditLogAgeLimit 365}#;$newMailbox = Get-Mailbox -Identity "$_.Identity" | Select Identity,AuditEnabled,AuditLogAgeLimit; Write-Host "$($newMailbox.Identity) has now been set to an age limit of $(($newMailbox.AuditLogAgeLimit).Split(".")[0]) days"; $newMailbox = $Null}
 		} Else {
-			Write-Host "[INFORM] If you wish to Extend the audit age limit to 365 days on any of these accounts with the command:`n`tSet-Mailbox –Identity <Identity> –AuditLogAgeLimit 365"
+			Write-Host "[INFORM] If you wish to Extend the audit age limit to 365 days on any of these accounts with the command:`n`tSet-Mailbox -Identity <Identity> -AuditLogAgeLimit 365"
 		}
 	} ELSE {
 		Write-Host "[GOOD] There are no mailboxes with an audit age limit less then 1 year"
@@ -241,7 +241,7 @@ Function O365-BasicAuth {
 			Write-Host "[GOOD] Creating an org wide Authentication policy."
 			New-AuthenticationPolicy -Name "Block Basic Auth"
 			Set-AuthenticationPolicy -Identity "Block Basic Auth" -AllowBasicAuthPop:$false -AllowBasicAuthImap:$false -AllowBasicAuthMapi:$false -AllowBasicAuthOfflineAddressBook:$false -AllowBasicAuthOutlookService:$false -AllowBasicAuthPowershell:$false -AllowBasicAuthReportingWebServices:$false -AllowBasicAuthRpc:$false -AllowBasicAuthSmtp:$false -AllowBasicAuthWebServices:$false
-			Set-OrganizationConfig -DefaultAuthenticationPolicy “Block Basic Auth”
+			Set-OrganizationConfig -DefaultAuthenticationPolicy "Block Basic Auth"
 			Write-Host "[INFORM] If you need to create an exception policy for some accounts: https://www.itpromentor.com/block-basic-auth/"
 		} Else {
 			Write-Host "[INFORM] If you wish to set up an org wide Authentication policy manually, check out these links:"
@@ -303,8 +303,8 @@ Function O365-DisableSharedMailboxSignin {
 # SIG # Begin signature block
 # MIIoCgYJKoZIhvcNAQcCoIIn+zCCJ/cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBMExZmY609rIhA
-# +CSykca8+9GDHpB+9M4c/aBcmOwYmaCCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCoXuj2utL8QlVc
+# iXt2NEV52MVOnvavFCWTMelDn+waoKCCIRYwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -486,33 +486,33 @@ Function O365-DisableSharedMailboxSignin {
 # MjAyMiBDQS0xAhANpRSGcCSUvHN8LRJjFZTxMA0GCWCGSAFlAwQCAQUAoIGEMBgG
 # CisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcC
 # AQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkEMSIE
-# IMa0Z+Va4dhIQCIcCCEmJ2GfB06pC4X+A3Im9THNtvUMMA0GCSqGSIb3DQEBAQUA
-# BIICAA5IfS5LjIfXhHQBa19mvrX2zrbK1YwwL0GuaY/BY6xfwdsQpJ3SoQajxXWG
-# /y8JirRskBXTc1ebD6ZqjrB3JfFTy7pZnPxQMRAFb414sU7dX7/15m4U4PqjtXQ8
-# rRkwWzIuhbLFtlDImeW20FZye2rb0U0QW2Np3ramwefYc6Ql+oCAXXdZxCrrNaL7
-# luMzlGr3lcjZy8GY3zMHWulL1OhySKHKoUX/27v3CuX68c1SJ12Hqrb2lCchvvWM
-# 7oG3a7WQtuWNBOmpLTuXpoc1hwsZAB6RV1opx+sry+Sa/VIIh/Pwg94axE+SlXp7
-# g7NQ0xc1ZoE3ZBc/NGauSNrEgzPoDkaf0RCxRB+PROPLmA72hJweYlZmJEZj/yAE
-# RwIkxhnyyE9JhheHEPFxIqLlSVcnXpCQiOq6+lKVYo6jgoiBzcaK0JjTER1va7y3
-# FGFIpPLSUNiBrRWXZOAXW1DWobw5OKSc6c+NyT1b583OZhxcVSh2L3iCqKLCWG7+
-# V82iC7wdwHgf6ldnRd/v5MqYjUcG2zykSMdk/tAk4i/fNLH8TdeZbpKSFRGyNGEm
-# QGkCQasrbZDgxGd3shU2IslWO609uZeo7u6nHD6W233OuZEPGjRCPqQ+FN8q6hB4
-# T/Sp7V041WczJARtqhKWBznBeHI3POkubV7PhZWhHyNmg4ywoYIDJjCCAyIGCSqG
+# IM72CoHsmhfU5o6bynZHo9KtbGef9yAXLsxmKBkOeXzTMA0GCSqGSIb3DQEBAQUA
+# BIICAMNphVnzLULrTsqoo2/YKmSmcRuiOw5/vN460+1d9XtupaFYuISpHpa0nlWQ
+# zrEvWwu16KTtGgfZRPtPYhbglsIaxhdtT8eNQUD+xIV+uImpqP/TqdjY7Hwksoya
+# 30IZSjJ9DIjM9tBbfws3k2YQBUBQyfDLiaSxz9x0l1FLWisI7EA4m57S8tJcp09S
+# e7K9JrRDVHuDrnlIjrNKunoArMDmdH1W5Ogth/v612ldiw9Q3QwQJcF+w2p3rYnK
+# NVUYqsVVFAExcgZXL7+fr0JaVRGDSVdh444UL85qPswm6ITZ5EorinvhdC16fur5
+# sllS+mSMmCwDzQoezPGycHKCbrh3z/b8y5t6MZ1Ar22ImrTxml3s/Wm/PAzcn+x7
+# WNOxZdG9ztF/1qah6JSxqg0MnkCpcL5OWfy0LojQDfgZ8VcAAPHu7Yc2jsC0xB/h
+# 4xytKmeibxPEH/OATxDphwuVWNF/ZN3P4mt5dOhx9JyB1QVSP8ijAK9zIYI1SK0S
+# aAP1L8v/OAsXcw1JFcWzgOOV2Hr+fgYRRB9znC95FALma7u+kSRDK9JQVA/wxUr1
+# +cNnNfqN87hiAbI9qZMhAH2iKZghvjlBw2u/PTH5BHGcALHDFQWiVtq0WkC27aEh
+# UOJ7y1L+P4ndORnjPM0O4NJnCenNgVw5zinXht6VEdXWxVkPoYIDJjCCAyIGCSqG
 # SIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRp
 # Z2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVT
 # dGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+RU7bww+P+ZIY
 # NTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJ
-# KoZIhvcNAQkFMQ8XDTI2MTIwMzIzMDE1OVowLwYJKoZIhvcNAQkEMSIEIPDw3AEk
-# ISwLGTajzzGKKRyZdVuixZ6fSBvBzLNpXTgdMA0GCSqGSIb3DQEBAQUABIICAKpa
-# fOKeBHZXDaeZRuEqmMhKHRIs+knMv/wGL8CsPI3SkH5vIgYSk7CY9tEpYkm9r48x
-# vA+BiGP41V3eJLE4AHK25El7Q14OblgDbPDV0XW8FInJM8M1hxfU1SEo3va3uZ6Q
-# w8qPqz5QYZDqMVrvFR3p5RQHWjyJ5nLmrFTc1cRWJBb3za3Afw+SftZnwBVVJeKV
-# GWKBHgofOr/yJJQxr37yVB2p04oWnbnb/mpZKSiw0LBkTEEtFGIrTK7H723JrzUs
-# Dcoe4OyftIvL/p8yUxna9a8F8jk3KvpaSShvSPe/mDlOJoQ9abujXtt1orYaT1cZ
-# Yam2GUU2GG8fqDrW1OemyzDP1XBzhMs4UWpFkRjhEIONT1AAzsW9/6ncSQJKlb4K
-# ydzZV8GwAETNgoRTgIskmMS5MI3Nv1pDJosfTNWVp2U/EZSj5rPx0gPsfNQHG6/E
-# 6Z1EKsOgz4jNR1rYcpkZtr6vuapRavDRRoWVm4qzNT9sCInl5LHXqhWR3uiPl0t+
-# kPgIrfDAE7yCnVR5OQpTi8se8m7U8gevTQHcxTf5WuyGFAwEKwOmZgbma4Du+XXh
-# tu2OF/oknr9yKDmIyP6LryB6CKatpYlBhae+Pebtg6CZP1pH/irlz/p0Tl8xhzkU
-# ApOhuXoaXR+EX4S7Jz/5hhJEhREwCH7RaFSW8YB3
+# KoZIhvcNAQkFMQ8XDTI2MTIwMzIzMTcyNVowLwYJKoZIhvcNAQkEMSIEIJu1wREZ
+# rRfRAYCGtx5sYDIarIYWRzT8bSFQZqAVTnjSMA0GCSqGSIb3DQEBAQUABIICAG69
+# pIPVbdpdEhny/bL493DETk17Q42AxiFT8fBmavW+fEjHRlREknWJAH2oJ8u2ALBb
+# Xd7EXpEwghfB0YJ9Kfiqe/XOIRubdYRoArHvq8n1Xjuy3D7SRp7IwZ7SvBCkULf+
+# WToJLikA9jLLEatB2WpeqbkyN04Bt/8sYr8RZYOKfyfKAnHw/FnkoaRa7zJ2rC+z
+# pamHPtbQDDyX3hJknJiMErMHQagmena7VMYJL/9GRjK2RXZdXhZuJaw8wGoOnNnh
+# 1VyIuilgvN7ElqeSix2/Q46lxLTE0Fs/MadrO062PejLyXl/wgzv6KKiezLWVDq/
+# 3R08cUG+y66czWYBx0SkNXXxclEklDzgrpk/NktUUWtKxiex/8k3zx1t5uTc8Pdp
+# Pf88YAdL5+Q/WcOTwmsd2AXTF/bkJYDM6SPUsgz9BZY7HMrHIGf2IQz/Ya7xvYQf
+# eGut81a3+Uie54BvTdsfJbw5p6oDjfzjtS+DpCLEGLzH0eA+ABrmk1lAiX6Ba8zG
+# fBJQXsnNJFOrTR22lKOfcCe/iBjeGgCbmnxZOnE9XPhoKfiXHslQEpNXR9fihd7w
+# VVdr5l2Tg3neZN6Rw/YtQZowL9GfyGuq/yjqvcVK0yNtJdPSvUZ6drBsNSEYeos1
+# Hmm0/CnczIeXAVyDnOEjPAMAIBHUnX2tJtLkLMKA
 # SIG # End signature block

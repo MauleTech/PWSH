@@ -104,7 +104,7 @@ Write-Host "[3/5] Retrieving certificate '$CertName' from vault '$VaultName'..."
 # This requires the App Registration to have "Get" permission on Key Vault Secrets.
 $secret = Get-AzKeyVaultSecret -VaultName $VaultName -Name $CertName
 
-# Validate content type — we need PFX (PKCS#12), not PEM
+# Validate content type - we need PFX (PKCS#12), not PEM
 $contentType = $secret.ContentType
 Write-Host "  Content type: $contentType" -ForegroundColor Gray
 if ($contentType -eq 'application/x-pem-file') {
@@ -230,7 +230,7 @@ $filesToSign = @()
 $filesToSign += Get-ChildItem -Path (Join-Path $RepoRoot '*') -Include "*.ps1", "*.psm1" -Recurse -File |
     Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
 
-# Note: .txt files are excluded — Windows does not recognize them as a signable format,
+# Note: .txt files are excluded - Windows does not recognize them as a signable format,
 # so Set-AuthenticodeSignature will fail with "UnknownError" on .txt files.
 
 # Deduplicate

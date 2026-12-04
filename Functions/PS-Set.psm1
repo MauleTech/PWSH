@@ -117,9 +117,9 @@ function Set-ClaudeCodeAutoUpdate {
 		downloads new versions into each user's own profile instead, so per-user copies build
 		up while the system-wide copy falls behind.
 
-		DISABLE_AUTOUPDATER only stops the background check. "claude update" and
-		"claude install" still work, and Install-ClaudeCode relies on that, so this function
-		does not use DISABLE_UPDATES, which would block them.
+		DISABLE_AUTOUPDATER only stops the background check; users can still run
+		"claude update" or "claude install" themselves. DISABLE_UPDATES would block those too,
+		but this function does not set it.
 
 		Other settings already in the file are kept. If the file exists but is not valid JSON
 		it is left untouched, because Claude Code refuses to start with an unreadable managed

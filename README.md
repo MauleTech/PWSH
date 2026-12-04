@@ -35,6 +35,7 @@ Enable-SSL #Enables SSL Permanently
   Add-EdgeShortcut
   Add-FileFolderShortcut
   Add-IEShortcut
+  Add-PathEntry
   Add-RDPCertificate
   Add-RDPShortcut
   Add-WebShortcut
@@ -125,7 +126,9 @@ Enable-SSL #Enables SSL Permanently
   Get-ADUserPassExpirations
   Get-ADUsersPasswordExpiring
   Get-BitLockerKey
+  Get-ClaudeCodePath
   Get-ClaudeCodeStatus
+  Get-ClaudeCodeVersionInfo
   Get-ClientDiscovery
   Get-ComputerEntraStatus
   Get-ComputerLifecycleAgeBasis
@@ -240,9 +243,12 @@ Enable-SSL #Enables SSL Permanently
 --------
   Remove-ADStaleComputers
   Remove-ClaudeCode
+  Remove-ClaudeCodeUserInstall
+  Remove-DirectoryTree
   Remove-DuplicateFiles
   Remove-ITS247InstallFolder
   Remove-OrphanedInstallerFiles
+  Remove-PathEntry
   Remove-PathForcefully
   Remove-PpkgInstallFolder
   Remove-StaleObjects
@@ -275,6 +281,7 @@ Enable-SSL #Enables SSL Permanently
 
 [Send]
 ------
+  Send-EnvironmentChangeBroadcast
   Send-Item
   Send-WakeOnLan
 
@@ -282,6 +289,7 @@ Enable-SSL #Enables SSL Permanently
 -----
   Set-AutoLogon
   Set-ChocolateySources
+  Set-ClaudeCodeAutoUpdate
   Set-ComputerLanguage
   Set-DailyReboot
   Set-DailyRebootDelay
@@ -311,6 +319,8 @@ Enable-SSL #Enables SSL Permanently
 
 [Test]
 ------
+  Test-ClaudeCodeSignature
+  Test-IsAdmin
   Test-PendingReboot
   Test-SmtpRelay
 

@@ -1,8 +1,8 @@
 {
     "https://claude.ai/install.ps1": {
-        "SHA256": "B9702ECF2928354DFC32E25468848408DE40B82D237F83953FDC6D6D655050EF",
-        "LastVerified": "2026-02-26",
-        "Note": "Claude Code official installer script"
+        "SHA256": "CD17C6B555F761D60373659824BF805E1510538226E4C7028E19D7494937A333",
+        "LastVerified": "2026-12-04",
+        "Note": "Claude Code official installer script (redirects to downloads.claude.ai/claude-code-releases/bootstrap.ps1). Install-ClaudeCode no longer uses it; it downloads claude.exe directly and verifies it against the release manifest."
     },
     "https://community.chocolatey.org/install.ps1": {
         "SHA256": "44E045ED5350758616D664C5AF631E7F2CD10165F5BF2BD82CBF3A0BB8F63462",

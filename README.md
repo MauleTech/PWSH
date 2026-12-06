@@ -281,6 +281,7 @@ Enable-SSL #Enables SSL Permanently
 [Set]
 -----
   Set-AutoLogon
+  Set-AutoServiceStartTask
   Set-ChocolateySources
   Set-ComputerLanguage
   Set-DailyReboot

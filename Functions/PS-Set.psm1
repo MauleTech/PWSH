@@ -14,6 +14,343 @@ Function Set-AutoLogon {
 	Write-Host "End of Set autologon"
 }
 
+Function Set-AutoServiceStartTask {
+<#
+	.SYNOPSIS
+		Schedules Invoke-StartService.ps1 to start stopped automatic services after boot and on a repeating interval.
+	.DESCRIPTION
+		For servers where some services (Duo Authentication Proxy, Azure AD Sync / Entra Connect, 3CX
+		and so on) fail to start at boot but start fine a few minutes later.
+
+		This function:
+		  1. Copies Invoke-StartService.ps1 from the local PWSH clone (or downloads it from GitHub) into
+		     $env:ProgramFiles\MauleTech\StartService. That folder is limited to Administrators and
+		     SYSTEM for writing, because the task runs the script as SYSTEM. A script in a folder that
+		     standard users can change (such as C:\IT, which inherits write access from C:\) would let
+		     any signed-in user run code as SYSTEM.
+		  2. Checks the copied script's Authenticode signature (Maule Technologies) before using it.
+		  3. Registers the scheduled task 'MauleTech-StartAutoServices', running as SYSTEM, that fires
+		     -BootDelayMinutes after boot and then every -IntervalMinutes until the next reboot.
+
+		Results are logged to $env:ProgramFiles\MauleTech\StartService\Logs\Invoke-StartService.log
+		and to the Application event log (source 'MauleTech-StartService', event 1000 = started,
+		1001 = failed to start). The task's Last Run Result is 0x1 when a service could not be started.
+
+		Run it again to change settings; it replaces the existing task and refreshes the script.
+		Note: the task will restart any automatic service an admin stops on purpose. Disable the task
+		for maintenance windows (Disable-ScheduledTask -TaskName 'MauleTech-StartAutoServices').
+	.PARAMETER BootDelayMinutes
+		Minutes after boot before the first run. Defaults to 15. Range 1-120.
+	.PARAMETER IntervalMinutes
+		Minutes between runs after the first. Defaults to 60. Range 15-1440.
+	.PARAMETER ExcludeService
+		Extra service names or display names (wildcards allowed) the task should never start, on top of
+		the built-in run-once list in Invoke-StartService.ps1.
+	.PARAMETER PriorityService
+		Service names or display names (wildcards allowed) to start first, in order. If omitted, the
+		script default is used (Duo Authentication Proxy, ADSync, 3CX*).
+	.PARAMETER TimeoutSeconds
+		How long the script waits for each service to reach Running. Defaults to 60. Range 5-600.
+	.PARAMETER SourcePath
+		Path to a specific copy of Invoke-StartService.ps1 to install. By default the copy in the local
+		PWSH clone ($PWSHFolder) is used, or it is downloaded from GitHub if there is no clone.
+	.PARAMETER AllowUnsigned
+		Install the script even if its signature is not a valid Maule Technologies signature. Only use
+		this for testing a branch that has not been signed yet.
+	.PARAMETER RunNow
+		Start the task once immediately after creating it.
+	.PARAMETER Remove
+		Remove the scheduled task and the installed script. The log folder is kept.
+	.EXAMPLE
+		Set-AutoServiceStartTask
+		Runs the check 15 minutes after every boot, then every hour.
+	.EXAMPLE
+		Set-AutoServiceStartTask -ExcludeService 'SomeVendorUpdater*' -RunNow
+		Adds an exclusion and runs the check right away.
+	.EXAMPLE
+		Set-AutoServiceStartTask -BootDelayMinutes 10 -IntervalMinutes 30 -PriorityService 'DuoAuthProxy','ADSync'
+		Runs sooner and more often, and starts only Duo and ADSync ahead of everything else.
+	.EXAMPLE
+		Set-AutoServiceStartTask -Remove
+		Removes the scheduled task and the installed script.
+	.NOTES
+		Requires an elevated session and the ScheduledTasks module (Windows Server 2012 or later).
+#>
+	[CmdletBinding(DefaultParameterSetName = 'Register')]
+	param (
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateRange(1, 120)]
+		[int]$BootDelayMinutes = 15,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateRange(15, 1440)]
+		[int]$IntervalMinutes = 60,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[string[]]$ExcludeService,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[string[]]$PriorityService,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateRange(5, 600)]
+		[int]$TimeoutSeconds = 60,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[string]$SourcePath,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[switch]$AllowUnsigned,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[switch]$RunNow,
+
+		[Parameter(Mandatory = $true, ParameterSetName = 'Remove')]
+		[switch]$Remove
+	)
+
+	$TaskName       = 'MauleTech-StartAutoServices'
+	$InstallDir     = Join-Path $env:ProgramFiles 'MauleTech\StartService'
+	$ScriptFile     = Join-Path $InstallDir 'Invoke-StartService.ps1'
+	$LogFile        = Join-Path $InstallDir 'Logs\Invoke-StartService.log'
+	$DownloadUrl    = 'https://raw.githubusercontent.com/MauleTech/PWSH/refs/heads/main/Scripts/Server-Reboots/Invoke-StartService.ps1'
+	$ExpectedSigner = 'Maule Technologies'
+	$PowerShellExe  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+	$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+		[Security.Principal.WindowsBuiltInRole]::Administrator)
+	if (-not $IsAdmin) {
+		Write-Host "Administrator privileges are required." -ForegroundColor Red
+		return
+	}
+	if (-not (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue)) {
+		Write-Host "The ScheduledTasks module is not available. Windows Server 2012 or later is required." -ForegroundColor Red
+		return
+	}
+
+	#region Remove
+	if ($PSCmdlet.ParameterSetName -eq 'Remove') {
+		if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+			try {
+				Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+				Write-Host "Scheduled task '$TaskName' removed." -ForegroundColor Green
+			} catch {
+				Write-Host "Failed to remove scheduled task '$TaskName': $($_.Exception.Message)" -ForegroundColor Red
+				return
+			}
+		} else {
+			Write-Host "Scheduled task '$TaskName' does not exist." -ForegroundColor Yellow
+		}
+		if (Test-Path -LiteralPath $ScriptFile) {
+			Remove-Item -LiteralPath $ScriptFile -Force -ErrorAction SilentlyContinue
+			Write-Host "Removed $ScriptFile" -ForegroundColor Green
+		}
+		if (Test-Path -LiteralPath (Split-Path $LogFile -Parent)) {
+			Write-Host "Logs kept in $(Split-Path $LogFile -Parent)" -ForegroundColor Cyan
+		}
+		return
+	}
+	#endregion
+
+	#region Validate input
+	# Names end up inside single-quoted strings in the task's command line. Allow printable ASCII
+	# only (PowerShell also treats Unicode curly quotes as quote characters) and no quote marks.
+	foreach ($Name in @($ExcludeService) + @($PriorityService)) {
+		if ($null -eq $Name) { continue }
+		if (($Name -notmatch '^[\x20-\x7E]+$') -or ($Name -match "['""``]") -or [string]::IsNullOrWhiteSpace($Name)) {
+			Write-Host "Invalid service name or pattern: '$Name'. Use plain ASCII with no quote characters." -ForegroundColor Red
+			return
+		}
+	}
+	#endregion
+
+	#region Find the source script
+	$UseDownload = $false
+	if ($SourcePath) {
+		if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+			Write-Host "SourcePath not found: $SourcePath" -ForegroundColor Red
+			return
+		}
+	} elseif ((Test-Path Variable:PWSHFolder) -and $Global:PWSHFolder -and
+		(Test-Path -LiteralPath (Join-Path $Global:PWSHFolder 'Scripts\Server-Reboots\Invoke-StartService.ps1'))) {
+		$SourcePath = Join-Path $Global:PWSHFolder 'Scripts\Server-Reboots\Invoke-StartService.ps1'
+	} else {
+		$UseDownload = $true
+	}
+	#endregion
+
+	#region Create the protected install folder
+	# Administrators and SYSTEM get full control, Users get read and execute, nothing is inherited.
+	try {
+		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
+		$Acl.SetAccessRuleProtection($true, $false)
+		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+		$Propagate = [System.Security.AccessControl.PropagationFlags]::None
+		foreach ($Rule in @(@('S-1-5-32-544', 'FullControl'), @('S-1-5-18', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+			$Sid = New-Object System.Security.Principal.SecurityIdentifier($Rule[0])
+			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Sid, $Rule[1], $Inherit, $Propagate, 'Allow')))
+		}
+		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+		if (-not (Test-Path -LiteralPath $InstallDir)) {
+			New-Item -ItemType Directory -Path $InstallDir -Force -ErrorAction Stop | Out-Null
+		}
+		Set-Acl -LiteralPath $InstallDir -AclObject $Acl -ErrorAction Stop
+		$LogDir = Split-Path $LogFile -Parent
+		if (-not (Test-Path -LiteralPath $LogDir)) {
+			New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null
+		}
+	} catch {
+		Write-Host "Could not create or secure $InstallDir : $($_.Exception.Message)" -ForegroundColor Red
+		return
+	}
+	#endregion
+
+	#region Install and verify the script
+	$Staging = "$ScriptFile.new"
+	try {
+		if ($UseDownload) {
+			Write-Host "Downloading Invoke-StartService.ps1 from GitHub..." -ForegroundColor Cyan
+			[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+			$ProgressPreference = 'SilentlyContinue'
+			Invoke-WebRequest -Uri $DownloadUrl -OutFile $Staging -UseBasicParsing -ErrorAction Stop
+		} else {
+			Write-Host "Copying Invoke-StartService.ps1 from $SourcePath" -ForegroundColor Cyan
+			Copy-Item -LiteralPath $SourcePath -Destination $Staging -Force -ErrorAction Stop
+		}
+	} catch {
+		Write-Host "Could not get Invoke-StartService.ps1: $($_.Exception.Message)" -ForegroundColor Red
+		Remove-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue
+		return
+	}
+
+	# Check the copy in the protected folder, not the source, so it cannot change after the check
+	$Signature = Get-AuthenticodeSignature -LiteralPath $Staging -ErrorAction SilentlyContinue
+	$SigStatus = if ($Signature) { $Signature.Status } else { 'NotEvaluated' }
+	$SigSubject = if ($Signature -and $Signature.SignerCertificate) { $Signature.SignerCertificate.Subject } else { '<unsigned>' }
+	if (($SigStatus -eq 'Valid') -and ($SigSubject -like "*$ExpectedSigner*")) {
+		Write-Host " [OK] Signed by $ExpectedSigner" -ForegroundColor Green
+	} elseif ($AllowUnsigned) {
+		Write-Host " [WARN] Signature check failed ($SigStatus, $SigSubject). Continuing because -AllowUnsigned was used." -ForegroundColor Yellow
+	} else {
+		Write-Host " [ABORT] Invoke-StartService.ps1 is not validly signed by $ExpectedSigner ($SigStatus, $SigSubject)." -ForegroundColor Red
+		Write-Host "         Use -AllowUnsigned only if you have verified the file another way." -ForegroundColor Red
+		Remove-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue
+		return
+	}
+
+	try {
+		Move-Item -LiteralPath $Staging -Destination $ScriptFile -Force -ErrorAction Stop
+	} catch {
+		Write-Host "Could not install $ScriptFile : $($_.Exception.Message)" -ForegroundColor Red
+		Remove-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue
+		return
+	}
+	#endregion
+
+	#region Build the task
+	function ConvertTo-QuotedList {
+		param ([string[]]$Items)
+		($Items | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ','
+	}
+	$ScriptArgs = "-LogPath $(ConvertTo-QuotedList $LogFile) -WriteEventLog -TimeoutSeconds $TimeoutSeconds"
+	if ($ExcludeService) { $ScriptArgs += " -ExcludeService $(ConvertTo-QuotedList $ExcludeService)" }
+	if ($PSBoundParameters.ContainsKey('PriorityService')) {
+		if ($PriorityService) {
+			$ScriptArgs += " -PriorityService $(ConvertTo-QuotedList $PriorityService)"
+		} else {
+			$ScriptArgs += " -PriorityService @()"
+		}
+	}
+	$Command = "& $(ConvertTo-QuotedList $ScriptFile) $ScriptArgs; exit `$LASTEXITCODE"
+	$Encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+	$Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $Encoded"
+
+	$Description = "MauleTech: starts automatic services that failed to start at boot. Runs $BootDelayMinutes minutes after boot, then every $IntervalMinutes minutes. " +
+		"Command: $Command  Log: $LogFile  Created by Set-AutoServiceStartTask; remove with Set-AutoServiceStartTask -Remove."
+	$Esc = { param($Text) [System.Security.SecurityElement]::Escape($Text) }
+
+	# Task XML: a boot trigger with a delay, repeating with no end (no Duration element) until the
+	# next reboot. Element order in the trigger follows the Task Scheduler schema.
+	$TaskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>MauleTech</Author>
+    <Description>$(& $Esc $Description)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT$($IntervalMinutes)M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Delay>PT$($BootDelayMinutes)M</Delay>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$(& $Esc $PowerShellExe)</Command>
+      <Arguments>$(& $Esc $Arguments)</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+	#endregion
+
+	#region Register
+	try {
+		Register-ScheduledTask -TaskName $TaskName -Xml $TaskXml -Force -ErrorAction Stop | Out-Null
+	} catch {
+		Write-Host "Failed to register scheduled task '$TaskName': $($_.Exception.Message)" -ForegroundColor Red
+		return
+	}
+
+	Write-Host "Scheduled task '$TaskName' created." -ForegroundColor Green
+	Write-Host "  Runs:       $BootDelayMinutes minutes after boot, then every $IntervalMinutes minutes, as SYSTEM" -ForegroundColor Cyan
+	Write-Host "  Script:     $ScriptFile" -ForegroundColor Cyan
+	Write-Host "  Log:        $LogFile" -ForegroundColor Cyan
+	Write-Host "  Event log:  Application, source 'MauleTech-StartService' (1000 started, 1001 failed)" -ForegroundColor Cyan
+	if ($ExcludeService) { Write-Host "  Excluding:  $($ExcludeService -join ', ')" -ForegroundColor Cyan }
+	Write-Host "  Preview:    & '$ScriptFile' -WhatIf -Verbose" -ForegroundColor Cyan
+	Write-Host "  Remove:     Set-AutoServiceStartTask -Remove" -ForegroundColor Cyan
+
+	if ($RunNow) {
+		try {
+			Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+			Write-Host "Task started. Results will appear in the log within a minute or two." -ForegroundColor Green
+		} catch {
+			Write-Host "Could not start the task: $($_.Exception.Message)" -ForegroundColor Red
+		}
+	}
+	#endregion
+}
+
 function Set-ChocolateySources {
     # Check if Chocolatey is installed
     if (-not (Get-Command choco.exe -ErrorAction SilentlyContinue)) {

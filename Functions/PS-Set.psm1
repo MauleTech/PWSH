@@ -206,7 +206,9 @@ Function Set-AutoServiceStartTask {
 	#endregion
 
 	#region Install and verify the script
-	$Staging = "$ScriptFile.new"
+	# Keep the .ps1 extension: Get-AuthenticodeSignature picks how to read the signature from the
+	# extension, and reports UnknownError for one it does not recognize (such as .new).
+	$Staging = Join-Path $InstallDir 'Invoke-StartService.staging.ps1'
 	try {
 		if ($UseDownload) {
 			Write-Host "Downloading Invoke-StartService.ps1 from GitHub..." -ForegroundColor Cyan
@@ -227,12 +229,15 @@ Function Set-AutoServiceStartTask {
 	$Signature = Get-AuthenticodeSignature -LiteralPath $Staging -ErrorAction SilentlyContinue
 	$SigStatus = if ($Signature) { $Signature.Status } else { 'NotEvaluated' }
 	$SigSubject = if ($Signature -and $Signature.SignerCertificate) { $Signature.SignerCertificate.Subject } else { '<unsigned>' }
+	$SigMessage = if ($Signature) { $Signature.StatusMessage } else { 'Get-AuthenticodeSignature returned nothing.' }
 	if (($SigStatus -eq 'Valid') -and ($SigSubject -like "*$ExpectedSigner*")) {
 		Write-Host " [OK] Signed by $ExpectedSigner" -ForegroundColor Green
 	} elseif ($AllowUnsigned) {
 		Write-Host " [WARN] Signature check failed ($SigStatus, $SigSubject). Continuing because -AllowUnsigned was used." -ForegroundColor Yellow
+		Write-Host "        $SigMessage" -ForegroundColor Yellow
 	} else {
 		Write-Host " [ABORT] Invoke-StartService.ps1 is not validly signed by $ExpectedSigner ($SigStatus, $SigSubject)." -ForegroundColor Red
+		Write-Host "         $SigMessage" -ForegroundColor Red
 		Write-Host "         Use -AllowUnsigned only if you have verified the file another way." -ForegroundColor Red
 		Remove-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue
 		return

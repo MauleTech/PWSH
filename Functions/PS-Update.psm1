@@ -116,7 +116,20 @@ Function Update-ClaudeDesktop {
 		Provisions the newest Claude Desktop MSIX machine-wide so every user (including RDS session users) gets it.
 	.DESCRIPTION
 		Built for RDS session hosts and other shared machines where Claude Desktop's per-user
-		auto-updater is a poor fit.
+		auto-updater is a poor fit, and safe to run on a single-user Windows 11 PC as well.
+
+		The host type decides who owns updates (Anthropic's guidance is to pick one update owner):
+		  Shared      - Windows Server (including RD Session Hosts) and Windows Enterprise
+		                multi-session. Detected as Win32_OperatingSystem ProductType 2 or 3;
+		                multi-session reports 3, the same as Windows Server. IT owns updates: the
+		                scheduled task sets disableAutoUpdates = 1 and provisions each newer version,
+		                which users get at their next sign-in.
+		  Workstation - Any other Windows client (ProductType 1). The in-app updater owns updates, so
+		                each user's copy updates itself without signing out. This function still
+		                provisions the newest version so new profiles start current, but it never
+		                sets disableAutoUpdates. If that policy is already 1 (for example from GPO or
+		                Intune), it is left alone and a warning is shown.
+		Use -HostType to override the detection.
 
 		1. Downloads the current Claude Desktop MSIX from Anthropic's official endpoint (or uses -MsixPath).
 		2. Checks the Authenticode signature with Test-ClaudeCodeSignature (Valid, signed by
@@ -127,7 +140,7 @@ Function Update-ClaudeDesktop {
 		   from the expected publisher (package family suffix pzs8sxrjxfjjc). Windows registers the
 		   newer version for each user at their next sign-in. Users already signed in keep the old
 		   version until they sign out.
-		5. Optionally sets the HKLM disableAutoUpdates policy so IT owns the update cadence.
+		5. On a shared host, optionally sets the HKLM disableAutoUpdates policy so IT owns the update cadence.
 		6. Reports users still on older versions and any legacy per-user (Squirrel .exe) installs.
 
 		The download, log and scheduled task script live in $env:ProgramFiles\MauleTech\ClaudeDesktop,
@@ -149,12 +162,18 @@ Function Update-ClaudeDesktop {
 		Sets HKLM:\SOFTWARE\Policies\Claude\disableAutoUpdates = 1 so the in-app updater stays off and
 		this function owns updates. Recommended for RDS. Note that any Claude policy key also hides
 		the in-app release channel setting and pins the machine to Stable.
+		Ignored, with a message, when the host type is Workstation. Use -HostType Shared to force it.
+	.PARAMETER HostType
+		Auto (default) detects Shared or Workstation as described above. Shared or Workstation forces
+		that behavior. When registering the scheduled task, a forced value is passed to the task.
 	.PARAMETER PrereqComponent
 		Also install and update machine-wide prerequisites with Install-ClaudeDesktopPrereqs -Update:
 		WindowsMcp (Python 3.13+ and uv), Git, NodeJS, Cowork. Prerequisite failures are logged but do
 		not fail the Claude update.
 	.PARAMETER RegisterScheduledTask
-		Creates a daily SYSTEM scheduled task that runs this function with -DisableAppAutoUpdate.
+		Creates a daily SYSTEM scheduled task that runs this function. On a shared host the task
+		runs it with -DisableAppAutoUpdate. On a workstation it only keeps the provisioned copy
+		current for new profiles.
 	.PARAMETER UnregisterScheduledTask
 		Removes the scheduled task and its script copy. Logs are kept.
 	.PARAMETER TaskTime
@@ -179,10 +198,14 @@ Function Update-ClaudeDesktop {
 		Update-ClaudeDesktop -DisableAppAutoUpdate -PrereqComponent WindowsMcp, Git, NodeJS
 	.EXAMPLE
 		Update-ClaudeDesktop -UnregisterScheduledTask
+	.EXAMPLE
+		Update-ClaudeDesktop -HostType Shared -DisableAppAutoUpdate
+		Treats a single-user PC like a shared host, so IT owns updates.
 	.NOTES
 		Sources: https://support.claude.com/en/articles/12622703-deploy-claude-desktop-for-windows
 		         https://support.claude.com/en/articles/12622667-enterprise-configuration
 		         https://devblogs.microsoft.com/insidemsix/msix-per-user-vs-all-users/
+		         https://learn.microsoft.com/azure/virtual-desktop/windows-multisession-faq (multi-session ProductType)
 	.OUTPUTS
 		System.Boolean. $true when the provisioned version is current when the function finishes.
 	#>
@@ -202,6 +225,11 @@ Function Update-ClaudeDesktop {
 		[Parameter(ParameterSetName = 'Register')]
 		[ValidateSet('WindowsMcp', 'Git', 'NodeJS', 'Cowork')]
 		[string[]]$PrereqComponent,
+
+		[Parameter(ParameterSetName = 'Update')]
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateSet('Auto', 'Shared', 'Workstation')]
+		[string]$HostType = 'Auto',
 
 		[Parameter(ParameterSetName = 'Register', Mandatory = $true)]
 		[switch]$RegisterScheduledTask,
@@ -245,6 +273,19 @@ Function Update-ClaudeDesktop {
 		Set-Acl -LiteralPath $WorkFolder -AclObject $Acl -ErrorAction Stop
 	}
 
+	function Get-ClaudeHostType {
+		# ProductType: 1 = workstation, 2 = domain controller, 3 = server. Windows Enterprise
+		# multi-session also reports 3, so it is treated as shared along with Windows Server.
+		$Os = Get-CimInstance -ClassName Win32_OperatingSystem -Property ProductType, Caption -ErrorAction SilentlyContinue
+		if (-not $Os) {
+			return [pscustomobject]@{ Type = 'Shared'; Reason = 'OS type could not be read, so treating it as shared (IT owns updates)' }
+		}
+		if ($Os.ProductType -eq 1) {
+			return [pscustomobject]@{ Type = 'Workstation'; Reason = "$($Os.Caption) (single-user)" }
+		}
+		[pscustomobject]@{ Type = 'Shared'; Reason = "$($Os.Caption) (multi-user)" }
+	}
+
 	if (-not (Test-IsAdmin)) {
 		Write-Host "Update-ClaudeDesktop must be run as Administrator." -ForegroundColor Red
 		return $false
@@ -252,6 +293,17 @@ Function Update-ClaudeDesktop {
 	if ($PSVersionTable.PSEdition -eq 'Core') {
 		Write-Host "Run this in Windows PowerShell 5.1 (powershell.exe). Appx cmdlets are unreliable in PowerShell 7." -ForegroundColor Yellow
 	}
+
+	if ($HostType -eq 'Auto') {
+		$Detected = Get-ClaudeHostType
+		$Mode = $Detected.Type
+		$ModeReason = "detected: $($Detected.Reason)"
+	} else {
+		$Mode = $HostType
+		$ModeReason = 'set by -HostType'
+	}
+	if ($Mode -eq 'Shared') { $Owner = 'IT owns updates' } else { $Owner = 'the in-app updater owns updates' }
+	Write-Verbose "Host type $Mode ($ModeReason); $Owner."
 
 	#region Scheduled task management
 	if ($UnregisterScheduledTask) {
@@ -276,11 +328,14 @@ Function Update-ClaudeDesktop {
 		# Save a self-contained copy of every function the run needs, so the task does not depend on
 		# the library or the internet bootstrap. Keep this list in step with the calls below.
 		$Needed = @('Update-ClaudeDesktop', 'Test-IsAdmin', 'Test-ClaudeCodeSignature')
-		$TaskArgs = '-DisableAppAutoUpdate'
+		# Only a shared host hands updates to IT. A forced -HostType is passed on so the task does the same.
+		# Both values are limited by ValidateSet, so they are safe to write into the script.
+		$TaskArgs = ''
+		if ($Mode -eq 'Shared') { $TaskArgs = '-DisableAppAutoUpdate' }
+		if ($HostType -ne 'Auto') { $TaskArgs += " -HostType $HostType" }
 		if ($PrereqComponent) {
 			$Needed += 'Install-ClaudeDesktopPrereqs', 'Get-WinGetPath'
 			if ($PrereqComponent -contains 'WindowsMcp') { $Needed += 'Install-WindowsMcpPrereqs' }
-			# Values are limited by ValidateSet, so they are safe to write into the script
 			$TaskArgs += " -PrereqComponent $($PrereqComponent -join ',')"
 		}
 		$ScriptBody = ''
@@ -315,6 +370,7 @@ Function Update-ClaudeDesktop {
 		try {
 			Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Description 'Provisions the newest Claude Desktop MSIX machine-wide. Users get it at next sign-in.' -Force -ErrorAction Stop | Out-Null
 			Write-Host "Scheduled task '$TaskName' created." -ForegroundColor Green
+			Write-Host "  Host:    $Mode ($ModeReason); $Owner" -ForegroundColor Cyan
 			Write-Host "  Runs:    daily at $($TaskTime.ToString('h:mm tt')) as SYSTEM" -ForegroundColor Cyan
 			if ($AtStartup) { Write-Host "  Also:    at startup, after a $StartupDelayMinutes minute delay" -ForegroundColor Cyan }
 			if ($PrereqComponent) { Write-Host "  Prereqs: $($PrereqComponent -join ', ') (installed and kept updated)" -ForegroundColor Cyan }
@@ -340,11 +396,21 @@ Function Update-ClaudeDesktop {
 		Add-Content -LiteralPath $LogFile -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding ASCII
 	}
 
+	Write-ClaudeLog "Host type: $Mode ($ModeReason); $Owner."
+
 	#region Policy
-	if ($DisableAppAutoUpdate) {
-		$PolicyKey = 'HKLM:\SOFTWARE\Policies\Claude'
+	$PolicyKey = 'HKLM:\SOFTWARE\Policies\Claude'
+	$Current = (Get-ItemProperty -Path $PolicyKey -Name disableAutoUpdates -ErrorAction SilentlyContinue).disableAutoUpdates
+	if ($Mode -eq 'Workstation') {
+		if ($DisableAppAutoUpdate) {
+			Write-ClaudeLog "Not setting disableAutoUpdates: on a single-user PC the in-app updater owns updates. Use -HostType Shared to override." 'Yellow'
+		}
+		if ($Current -eq 1) {
+			# Could be deliberate (GPO or Intune), so report it rather than remove it
+			Write-ClaudeLog "disableAutoUpdates is already 1 here, so the in-app updater is off and users only get new versions when they sign out. Remove $PolicyKey\disableAutoUpdates if that is not intended." 'Yellow'
+		}
+	} elseif ($DisableAppAutoUpdate) {
 		if (-not (Test-Path $PolicyKey)) { New-Item -Path $PolicyKey -Force | Out-Null }
-		$Current = (Get-ItemProperty -Path $PolicyKey -Name disableAutoUpdates -ErrorAction SilentlyContinue).disableAutoUpdates
 		if ($Current -ne 1) {
 			New-ItemProperty -Path $PolicyKey -Name disableAutoUpdates -Value 1 -PropertyType DWord -Force | Out-Null
 			Write-ClaudeLog "Set policy disableAutoUpdates = 1 (IT now owns Claude Desktop updates)." 'Green'
@@ -487,7 +553,13 @@ Function Update-ClaudeDesktop {
 				$Names = ($Pkg.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' } | ForEach-Object {
 					if ($_.UserSecurityId.Username) { $_.UserSecurityId.Username } else { $_.UserSecurityId.Sid }
 				}) -join ', '
-				if ($Names) { Write-ClaudeLog "Still on $($Pkg.Version) until next sign-in: $Names" 'Yellow' }
+				if ($Names) {
+					if ($Mode -eq 'Workstation') {
+						Write-ClaudeLog "On $($Pkg.Version), and the in-app updater will update them: $Names"
+					} else {
+						Write-ClaudeLog "Still on $($Pkg.Version) until next sign-in: $Names" 'Yellow'
+					}
+				}
 			}
 		}
 		#endregion

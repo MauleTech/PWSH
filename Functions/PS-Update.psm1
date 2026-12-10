@@ -110,6 +110,414 @@ function Update-ClaudeCode {
 	return [bool]$Result
 }
 
+Function Update-ClaudeDesktop {
+	<#
+	.SYNOPSIS
+		Provisions the newest Claude Desktop MSIX machine-wide so every user (including RDS session users) gets it.
+	.DESCRIPTION
+		Built for RDS session hosts and other shared machines where Claude Desktop's per-user
+		auto-updater is a poor fit.
+
+		1. Downloads the current Claude Desktop MSIX from Anthropic's official endpoint (or uses -MsixPath).
+		2. Checks the Authenticode signature with Test-ClaudeCodeSignature (Valid, signed by
+		   "Anthropic, PBC"), and that the manifest identity is "Claude" from that publisher.
+		3. Compares the MSIX version with the version already provisioned on the machine and skips
+		   the install when nothing is newer (unless -Force).
+		4. Provisions it with Add-AppxProvisionedPackage, then confirms the provisioned package comes
+		   from the expected publisher (package family suffix pzs8sxrjxfjjc). Windows registers the
+		   newer version for each user at their next sign-in. Users already signed in keep the old
+		   version until they sign out.
+		5. Optionally sets the HKLM disableAutoUpdates policy so IT owns the update cadence.
+		6. Reports users still on older versions and any legacy per-user (Squirrel .exe) installs.
+
+		The download, log and scheduled task script live in $env:ProgramFiles\MauleTech\ClaudeDesktop,
+		which is limited to Administrators and SYSTEM. $ITFolder is not used for this, because by
+		default it inherits write access for ordinary users from the root of the system drive, and
+		the task runs its script (and provisions its download) as SYSTEM.
+
+		Use -RegisterScheduledTask to have this run daily as SYSTEM. The task runs a self-contained
+		copy of this function and the helpers it needs, saved when the task is registered, so it does
+		not depend on the library being loaded. Re-register after updating the library to refresh it.
+
+		Run in Windows PowerShell 5.1 (powershell.exe). The Appx cmdlets are unreliable in PowerShell 7.
+		Requires Administrator privileges.
+	.PARAMETER MsixPath
+		Use a local or UNC MSIX file instead of downloading. Useful for servers without internet access.
+	.PARAMETER Force
+		Provision even if the same or newer version is already provisioned.
+	.PARAMETER DisableAppAutoUpdate
+		Sets HKLM:\SOFTWARE\Policies\Claude\disableAutoUpdates = 1 so the in-app updater stays off and
+		this function owns updates. Recommended for RDS. Note that any Claude policy key also hides
+		the in-app release channel setting and pins the machine to Stable.
+	.PARAMETER PrereqComponent
+		Also install and update machine-wide prerequisites with Install-ClaudeDesktopPrereqs -Update:
+		WindowsMcp (Python 3.13+ and uv), Git, NodeJS, Cowork. Prerequisite failures are logged but do
+		not fail the Claude update.
+	.PARAMETER RegisterScheduledTask
+		Creates a daily SYSTEM scheduled task that runs this function with -DisableAppAutoUpdate.
+	.PARAMETER UnregisterScheduledTask
+		Removes the scheduled task and its script copy. Logs are kept.
+	.PARAMETER TaskTime
+		Time of day for the scheduled task. Defaults to 3:15 AM.
+	.PARAMETER AtStartup
+		Also run the scheduled task at boot, in addition to the daily run. On RDS hosts that reboot
+		nightly, this provisions the new version before users sign in, so everyone gets it at first logon.
+	.PARAMETER StartupDelayMinutes
+		Minutes to wait after boot before the startup run (0 to 60). Defaults to 3. Downloads also
+		retry for about 5 minutes if the network is not ready.
+	.EXAMPLE
+		Update-ClaudeDesktop -DisableAppAutoUpdate
+	.EXAMPLE
+		Update-ClaudeDesktop -MsixPath "\\fileserver\Software\Claude\Claude.msix" -Verbose
+	.EXAMPLE
+		Update-ClaudeDesktop -RegisterScheduledTask -TaskTime "2:45 AM"
+	.EXAMPLE
+		Update-ClaudeDesktop -RegisterScheduledTask -AtStartup -StartupDelayMinutes 5
+	.EXAMPLE
+		Update-ClaudeDesktop -RegisterScheduledTask -AtStartup -PrereqComponent WindowsMcp, Git
+	.EXAMPLE
+		Update-ClaudeDesktop -DisableAppAutoUpdate -PrereqComponent WindowsMcp, Git, NodeJS
+	.EXAMPLE
+		Update-ClaudeDesktop -UnregisterScheduledTask
+	.NOTES
+		Sources: https://support.claude.com/en/articles/12622703-deploy-claude-desktop-for-windows
+		         https://support.claude.com/en/articles/12622667-enterprise-configuration
+		         https://devblogs.microsoft.com/insidemsix/msix-per-user-vs-all-users/
+	.OUTPUTS
+		System.Boolean. $true when the provisioned version is current when the function finishes.
+	#>
+	[CmdletBinding(DefaultParameterSetName = 'Update')]
+	[OutputType([bool])]
+	param(
+		[Parameter(ParameterSetName = 'Update')]
+		[string]$MsixPath,
+
+		[Parameter(ParameterSetName = 'Update')]
+		[switch]$Force,
+
+		[Parameter(ParameterSetName = 'Update')]
+		[switch]$DisableAppAutoUpdate,
+
+		[Parameter(ParameterSetName = 'Update')]
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateSet('WindowsMcp', 'Git', 'NodeJS', 'Cowork')]
+		[string[]]$PrereqComponent,
+
+		[Parameter(ParameterSetName = 'Register', Mandatory = $true)]
+		[switch]$RegisterScheduledTask,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[datetime]$TaskTime = '3:15 AM',
+
+		[Parameter(ParameterSetName = 'Register')]
+		[switch]$AtStartup,
+
+		[Parameter(ParameterSetName = 'Register')]
+		[ValidateRange(0, 60)]
+		[int]$StartupDelayMinutes = 3,
+
+		[Parameter(ParameterSetName = 'Unregister', Mandatory = $true)]
+		[switch]$UnregisterScheduledTask
+	)
+
+	$TaskName = 'MauleTech - Update Claude Desktop'
+	$PublisherSuffix = 'pzs8sxrjxfjjc'
+	$DownloadAttempts = 10
+	$WorkFolder = Join-Path $env:ProgramFiles 'MauleTech\ClaudeDesktop'
+	$TaskScript = Join-Path $WorkFolder 'Update-ClaudeDesktop.ps1'
+	$LogFile = Join-Path $WorkFolder 'Update-ClaudeDesktop.log'
+
+	function Initialize-ClaudeDesktopFolder {
+		# Administrators and SYSTEM only, nothing inherited, owned by Administrators.
+		# The task runs a script from here as SYSTEM and provisions the MSIX downloaded here.
+		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
+		$Acl.SetAccessRuleProtection($true, $false)
+		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+		$Prop = [System.Security.AccessControl.PropagationFlags]::None
+		foreach ($Sid in 'S-1-5-18', 'S-1-5-32-544') {
+			$Id = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Id, 'FullControl', $Inherit, $Prop, 'Allow')))
+		}
+		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+		if (-not (Test-Path -LiteralPath $WorkFolder)) {
+			New-Item -Path $WorkFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null
+		}
+		Set-Acl -LiteralPath $WorkFolder -AclObject $Acl -ErrorAction Stop
+	}
+
+	if (-not (Test-IsAdmin)) {
+		Write-Host "Update-ClaudeDesktop must be run as Administrator." -ForegroundColor Red
+		return $false
+	}
+	if ($PSVersionTable.PSEdition -eq 'Core') {
+		Write-Host "Run this in Windows PowerShell 5.1 (powershell.exe). Appx cmdlets are unreliable in PowerShell 7." -ForegroundColor Yellow
+	}
+
+	#region Scheduled task management
+	if ($UnregisterScheduledTask) {
+		if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+			Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+			Write-Host "Removed scheduled task '$TaskName'." -ForegroundColor Green
+		} else {
+			Write-Host "Scheduled task '$TaskName' not found." -ForegroundColor Yellow
+		}
+		Remove-Item -LiteralPath $TaskScript -Force -ErrorAction SilentlyContinue
+		return $true
+	}
+
+	if ($RegisterScheduledTask) {
+		try {
+			Initialize-ClaudeDesktopFolder
+		} catch {
+			Write-Host "Could not create or secure $WorkFolder : $($_.Exception.Message)" -ForegroundColor Red
+			return $false
+		}
+
+		# Save a self-contained copy of every function the run needs, so the task does not depend on
+		# the library or the internet bootstrap. Keep this list in step with the calls below.
+		$Needed = @('Update-ClaudeDesktop', 'Test-IsAdmin', 'Test-ClaudeCodeSignature')
+		$TaskArgs = '-DisableAppAutoUpdate'
+		if ($PrereqComponent) {
+			$Needed += 'Install-ClaudeDesktopPrereqs', 'Get-WinGetPath'
+			if ($PrereqComponent -contains 'WindowsMcp') { $Needed += 'Install-WindowsMcpPrereqs' }
+			# Values are limited by ValidateSet, so they are safe to write into the script
+			$TaskArgs += " -PrereqComponent $($PrereqComponent -join ',')"
+		}
+		$ScriptBody = ''
+		foreach ($Name in $Needed) {
+			$Cmd = Get-Command -Name $Name -CommandType Function -ErrorAction SilentlyContinue
+			if (-not $Cmd) {
+				Write-Host "$Name is not loaded, so the task cannot include it. Load the PWSH library first: irm ps.mauletech.com | iex" -ForegroundColor Red
+				return $false
+			}
+			$ScriptBody += "Function $Name {`r`n$($Cmd.Definition)`r`n}`r`n`r`n"
+		}
+		# Transcript captures Write-Host and winget output, which a SYSTEM task otherwise discards
+		$TranscriptPath = (Join-Path $WorkFolder 'LastRun.log') -replace "'", "''"
+		$ScriptBody += "Start-Transcript -Path '$TranscriptPath' -Force | Out-Null`r`ntry { Update-ClaudeDesktop $TaskArgs | Out-Null } finally { Stop-Transcript | Out-Null }`r`n"
+		try {
+			Set-Content -LiteralPath $TaskScript -Value $ScriptBody -Encoding ASCII -Force -ErrorAction Stop
+		} catch {
+			Write-Host "Could not write $TaskScript : $($_.Exception.Message)" -ForegroundColor Red
+			return $false
+		}
+
+		$Action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$TaskScript`""
+		$Trigger = @(New-ScheduledTaskTrigger -Daily -At $TaskTime)
+		if ($AtStartup) {
+			$BootTrigger = New-ScheduledTaskTrigger -AtStartup
+			# Give networking a head start so the download does not race the NIC coming up
+			if ($StartupDelayMinutes -gt 0) { $BootTrigger.Delay = "PT$($StartupDelayMinutes)M" }
+			$Trigger += $BootTrigger
+		}
+		$Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
+		$Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+		try {
+			Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Description 'Provisions the newest Claude Desktop MSIX machine-wide. Users get it at next sign-in.' -Force -ErrorAction Stop | Out-Null
+			Write-Host "Scheduled task '$TaskName' created." -ForegroundColor Green
+			Write-Host "  Runs:    daily at $($TaskTime.ToString('h:mm tt')) as SYSTEM" -ForegroundColor Cyan
+			if ($AtStartup) { Write-Host "  Also:    at startup, after a $StartupDelayMinutes minute delay" -ForegroundColor Cyan }
+			if ($PrereqComponent) { Write-Host "  Prereqs: $($PrereqComponent -join ', ') (installed and kept updated)" -ForegroundColor Cyan }
+			Write-Host "  Script:  $TaskScript" -ForegroundColor Cyan
+			Write-Host "  Log:     $LogFile" -ForegroundColor Cyan
+			Write-Host "  Remove:  Update-ClaudeDesktop -UnregisterScheduledTask" -ForegroundColor Cyan
+			return $true
+		} catch {
+			Write-Host "Failed to create scheduled task: $($_.Exception.Message)" -ForegroundColor Red
+			return $false
+		}
+	}
+	#endregion
+
+	try {
+		Initialize-ClaudeDesktopFolder
+	} catch {
+		Write-Host "Could not create or secure $WorkFolder : $($_.Exception.Message)" -ForegroundColor Red
+		return $false
+	}
+	function Write-ClaudeLog([string]$Message, [string]$Color = 'Cyan') {
+		Write-Host $Message -ForegroundColor $Color
+		Add-Content -LiteralPath $LogFile -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding ASCII
+	}
+
+	#region Policy
+	if ($DisableAppAutoUpdate) {
+		$PolicyKey = 'HKLM:\SOFTWARE\Policies\Claude'
+		if (-not (Test-Path $PolicyKey)) { New-Item -Path $PolicyKey -Force | Out-Null }
+		$Current = (Get-ItemProperty -Path $PolicyKey -Name disableAutoUpdates -ErrorAction SilentlyContinue).disableAutoUpdates
+		if ($Current -ne 1) {
+			New-ItemProperty -Path $PolicyKey -Name disableAutoUpdates -Value 1 -PropertyType DWord -Force | Out-Null
+			Write-ClaudeLog "Set policy disableAutoUpdates = 1 (IT now owns Claude Desktop updates)." 'Green'
+		} else {
+			Write-Verbose "Policy disableAutoUpdates already 1."
+		}
+	}
+	#endregion
+
+	#region Current state
+	$Provisioned = Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq 'Claude' -and $_.PackageName -like "*_$PublisherSuffix" }
+	$ProvisionedVersion = [version]'0.0.0.0'
+	if ($Provisioned) { $ProvisionedVersion = ($Provisioned | ForEach-Object { [version]$_.Version } | Sort-Object -Descending | Select-Object -First 1) }
+	Write-Verbose "Provisioned version: $ProvisionedVersion"
+
+	$Legacy = Get-ChildItem -Path "$env:SystemDrive\Users\*\AppData\Local\AnthropicClaude" -Directory -ErrorAction SilentlyContinue
+	if ($Legacy) {
+		Write-ClaudeLog "Legacy per-user (.exe) installs found. These do not update from the MSIX and should be uninstalled per user:" 'Yellow'
+		$Legacy | ForEach-Object { Write-ClaudeLog ("  " + $_.Parent.Parent.Parent.Name) 'Yellow' }
+	}
+	#endregion
+
+	#region Get the MSIX
+	$Downloaded = $false
+	if ($MsixPath) {
+		if (-not (Test-Path -LiteralPath $MsixPath -PathType Leaf)) {
+			Write-ClaudeLog "MSIX not found at $MsixPath" 'Red'
+			return $false
+		}
+		$Package = $MsixPath
+	} else {
+		# Use the native OS architecture; $env:PROCESSOR_ARCHITECTURE reports AMD64 inside x64 emulation on ARM64
+		$NativeArch = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE).PROCESSOR_ARCHITECTURE
+		if ($NativeArch -eq 'ARM64') { $Arch = 'arm64' } else { $Arch = 'x64' }
+		$Uri = "https://claude.ai/api/desktop/win32/$Arch/msix/latest/redirect"
+		$Package = Join-Path $WorkFolder "Claude-$Arch.msix"
+		Write-ClaudeLog "Downloading Claude Desktop MSIX ($Arch)..."
+		[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+		$PrevPref = $ProgressPreference
+		$ProgressPreference = 'SilentlyContinue'
+		# Retry so a run at boot survives the network not being ready yet (about 5 minutes total)
+		for ($Attempt = 1; $Attempt -le $DownloadAttempts; $Attempt++) {
+			try {
+				Invoke-WebRequest -Uri $Uri -OutFile $Package -UseBasicParsing -ErrorAction Stop
+				$Downloaded = $true
+				break
+			} catch {
+				Write-ClaudeLog "Download attempt $Attempt of $DownloadAttempts failed: $($_.Exception.Message)" 'Yellow'
+				if ($Attempt -lt $DownloadAttempts) { Start-Sleep -Seconds 30 }
+			}
+		}
+		$ProgressPreference = $PrevPref
+		if (-not $Downloaded) {
+			Write-ClaudeLog "Download failed after $DownloadAttempts attempts." 'Red'
+			Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue
+			return $false
+		}
+	}
+	#endregion
+
+	try {
+		#region Verify
+		$Sig = Test-ClaudeCodeSignature -Path $Package
+		if (-not $Sig.IsValid) {
+			Write-ClaudeLog "Signature check failed: $($Sig.Reason)" 'Red'
+			return $false
+		}
+		Write-Verbose "Signature valid: $($Sig.Signer)"
+
+		$Manifest = $null
+		try {
+			Add-Type -AssemblyName System.IO.Compression.FileSystem
+			$Zip = [System.IO.Compression.ZipFile]::OpenRead($Package)
+			try {
+				$Entry = $Zip.Entries | Where-Object { $_.FullName -eq 'AppxManifest.xml' } | Select-Object -First 1
+				if ($Entry) {
+					$Reader = New-Object System.IO.StreamReader($Entry.Open())
+					try { [xml]$Manifest = $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+				}
+			} finally {
+				$Zip.Dispose()
+			}
+		} catch {
+			Write-ClaudeLog "Could not read the package manifest: $($_.Exception.Message)" 'Red'
+			return $false
+		}
+		if (-not $Manifest) {
+			Write-ClaudeLog "AppxManifest.xml was not found in $Package. Is it an .msix (not an .msixbundle)?" 'Red'
+			return $false
+		}
+		$Identity = $Manifest.Package.Identity
+		if ($Identity.Name -ne 'Claude' -or $Identity.Publisher -notmatch '(^|,\s*)CN="?Anthropic, PBC"?(,|$)') {
+			Write-ClaudeLog "Unexpected package identity '$($Identity.Name)' from '$($Identity.Publisher)'. Aborting." 'Red'
+			return $false
+		}
+		$NewVersion = [version]$Identity.Version
+		Write-ClaudeLog "Package version $NewVersion, provisioned version $ProvisionedVersion."
+		#endregion
+
+		#region Provision
+		if ($NewVersion -le $ProvisionedVersion -and -not $Force) {
+			Write-ClaudeLog "Provisioned version is already current. Nothing to do." 'Green'
+		} else {
+			Write-ClaudeLog "Provisioning Claude Desktop $NewVersion for all users..."
+			# Anthropic's documented command uses -Regions all. Microsoft documents -Regions as a client
+			# OS option, so if it is rejected (for example on Windows Server), retry once without it.
+			$ProvisionArgs = @{ Online = $true; PackagePath = $Package; SkipLicense = $true; Regions = 'all'; ErrorAction = 'Stop' }
+			$Done = $false
+			while (-not $Done) {
+				try {
+					Add-AppxProvisionedPackage @ProvisionArgs | Out-Null
+					$Done = $true
+				} catch {
+					# 0x80073D06 = a newer version is already installed, which is fine
+					if ($_.Exception.Message -match '0x80073D06') {
+						Write-ClaudeLog "A newer version is already present. Treating as success." 'Yellow'
+						$Done = $true
+					} elseif ($ProvisionArgs.ContainsKey('Regions')) {
+						Write-ClaudeLog "Provisioning with -Regions all failed ($($_.Exception.Message)). Retrying without -Regions." 'Yellow'
+						$ProvisionArgs.Remove('Regions')
+					} else {
+						Write-ClaudeLog "Provisioning failed: $($_.Exception.Message)" 'Red'
+						return $false
+					}
+				}
+			}
+			$Check = Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq 'Claude' -and $_.PackageName -like "*_$PublisherSuffix" -and [version]$_.Version -ge $NewVersion }
+			if (-not $Check) {
+				Write-ClaudeLog "Provisioning did not register a Claude package from the expected publisher ($PublisherSuffix)." 'Red'
+				return $false
+			}
+			Write-ClaudeLog "Provisioned Claude Desktop $NewVersion. Users get it at their next sign-in." 'Green'
+		}
+		#endregion
+
+		#region Report users behind
+		$Registered = Get-AppxPackage -AllUsers -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -eq "Claude_$PublisherSuffix" }
+		foreach ($Pkg in $Registered) {
+			if ([version]$Pkg.Version -lt $NewVersion) {
+				$Names = ($Pkg.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' } | ForEach-Object {
+					if ($_.UserSecurityId.Username) { $_.UserSecurityId.Username } else { $_.UserSecurityId.Sid }
+				}) -join ', '
+				if ($Names) { Write-ClaudeLog "Still on $($Pkg.Version) until next sign-in: $Names" 'Yellow' }
+			}
+		}
+		#endregion
+
+		#region Prerequisites (failures are logged but do not fail the Claude update)
+		if ($PrereqComponent) {
+			Write-ClaudeLog "Checking prerequisites: $($PrereqComponent -join ', ')"
+			if (-not (Get-Command -Name Install-ClaudeDesktopPrereqs -CommandType Function -ErrorAction SilentlyContinue)) {
+				Write-ClaudeLog "Install-ClaudeDesktopPrereqs is not loaded. Skipping prerequisites." 'Yellow'
+			} else {
+				$PrereqOk = $false
+				try {
+					$PrereqOk = Install-ClaudeDesktopPrereqs -Component $PrereqComponent -Update
+				} catch {
+					Write-ClaudeLog "Prerequisite check stopped: $($_.Exception.Message)" 'Yellow'
+				}
+				if ($PrereqOk) {
+					Write-ClaudeLog "Prerequisites are installed and current." 'Green'
+				} else {
+					Write-ClaudeLog "One or more prerequisites failed. See the output above or run Install-ClaudeDesktopPrereqs -Verbose." 'Yellow'
+				}
+			}
+		}
+		#endregion
+		return $true
+	} finally {
+		if ($Downloaded) { Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue }
+	}
+}
+
 Function Update-DellPackages {
 	<#
 	.SYNOPSIS

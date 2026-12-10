@@ -169,6 +169,7 @@ Enable-SSL #Enables SSL Permanently
   Get-VMByFQDN
   Get-VMHostName
   Get-VSSWriter
+  Get-WinGetPath
 
 [Import]
 --------
@@ -183,6 +184,7 @@ Enable-SSL #Enables SSL Permanently
   Install-AppDefaults
   Install-Choco
   Install-ClaudeCode
+  Install-ClaudeDesktopPrereqs
   Install-Croc
   Install-NetExtender
   Install-NiniteApps
@@ -198,6 +200,7 @@ Enable-SSL #Enables SSL Permanently
   Install-UmbrellaDns
   Install-UmbrellaDNSasJob
   Install-UmbrellaDnsCert
+  Install-WindowsMcpPrereqs
   Install-WinGet
   Install-WinGetApps
   Install-WinRepairToolbox
@@ -327,6 +330,7 @@ Enable-SSL #Enables SSL Permanently
 [Update]
 --------
   Update-ClaudeCode
+  Update-ClaudeDesktop
   Update-DellPackages
   Update-DellServer
   Update-DnsServerRootHints

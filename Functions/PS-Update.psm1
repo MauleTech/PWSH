@@ -3606,16 +3606,20 @@ Function Update-WindowsTo11 {
 						New-Item -Path $DownloadsFolder -ItemType Directory -Force | Out-Null
 					}
 					$LocalIso = Join-Path $DownloadsFolder (Split-Path -Path $Path -Leaf)
+					# Copy under a temporary name and rename only once complete, so a copy
+					# cut short (reboot, killed task) never leaves a partial file that a
+					# later run would pick up as a good existing ISO.
+					$PartialIso = "$LocalIso.partial"
 					try {
 						Write-Log "Copying ISO from network share to $LocalIso (this may take a while)..."
-						Copy-Item -LiteralPath $Path -Destination $LocalIso -Force -ErrorAction Stop
+						Copy-Item -LiteralPath $Path -Destination $PartialIso -Force -ErrorAction Stop
+						Move-Item -LiteralPath $PartialIso -Destination $LocalIso -Force -ErrorAction Stop
 						$IsoPath = $LocalIso
 						Write-Log "ISO copied from network share: $IsoPath" -Level "SUCCESS"
 						break
 					} catch {
 						Write-Log "Failed to copy network ISO: $($_.Exception.Message)" -Level "WARNING"
-						# Remove a partial copy so a later run does not mistake it for a good ISO
-						Remove-Item -LiteralPath $LocalIso -Force -ErrorAction SilentlyContinue
+						Remove-Item -LiteralPath $PartialIso -Force -ErrorAction SilentlyContinue
 					}
 				}
 			}

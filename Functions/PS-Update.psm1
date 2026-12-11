@@ -2662,7 +2662,8 @@ Function Update-WindowsTo11 {
 	Path for structured log file. Defaults to $ITFolder\Logs with timestamped filename.
 
 	.PARAMETER Force
-	Force the upgrade even if the system appears to already be running Windows 11 25H2+.
+	Force the upgrade even if the system appears to already be running Windows 11 26H2+
+	(build 26300 or later). Machines on 25H2 (build 26200) or earlier upgrade without it.
 
 	.PARAMETER DownloadOnly
 	Only download the Windows 11 ISO without installing. Saved to $ITFolder\Downloads.
@@ -2701,7 +2702,10 @@ Function Update-WindowsTo11 {
 	Use to customize the task name or avoid conflicts with existing tasks.
 
 	.PARAMETER NetworkPaths
-	Array of UNC paths to check for setup.exe in priority order.
+	Array of UNC paths to check in priority order. Entries ending in setup.exe are run
+	directly from the share. Entries ending in .iso are tried only if no setup.exe entry
+	succeeded: the ISO is copied to $ITFolder\Downloads and mounted locally, before any
+	internet download is attempted.
 
 	.EXAMPLE
 	Update-WindowsTo11 -ScheduleAt "11:00 PM"
@@ -2731,9 +2735,10 @@ Function Update-WindowsTo11 {
 		[datetime]$ScheduleAt,
 		[string]$ScheduledTaskName = "MauleTech-UpdateWindowsTo11",
 		[string[]]$NetworkPaths = @(
-			"\\zeus\Win11Install$\Win11_25H2_English_x64.10.25\setup.exe",
+			"\\zeus\Win11Install$\Win11_26H2_English_x64.12.26\setup.exe",
 			"\\dc0\Win11$\setup.exe",
-			"\\fileserver\Images\Win11\setup.exe"
+			"\\fileserver\Images\Win11\setup.exe",
+			"\\zeus\Win11Install$\Win11_26H2_English_x64.iso"
 		)
 	)
 
@@ -3218,8 +3223,9 @@ Function Update-WindowsTo11 {
 	$buildNumber = [int]$os.BuildNumber
 	$osCaption = $os.Caption
 
-	if (-not $Force -and $osCaption -match 'Windows 11' -and $buildNumber -ge 26200) {
-		Write-Log "Already running Windows 11 25H2+ (Build $buildNumber) -- no upgrade needed." -Level "SUCCESS"
+	# Target release: Windows 11 26H2 (build 26300). 25H2 (26200) and earlier are upgraded.
+	if (-not $Force -and $osCaption -match 'Windows 11' -and $buildNumber -ge 26300) {
+		Write-Log "Already running Windows 11 26H2+ (Build $buildNumber) -- no upgrade needed." -Level "SUCCESS"
 		return
 	}
 
@@ -3545,6 +3551,8 @@ Function Update-WindowsTo11 {
 		$NetworkSetupPath = $null
 		if (-not $DownloadUrl) {
 			foreach ($Path in $NetworkPaths) {
+				# ISO entries are handled in the ISO stage below
+				if ($Path -like '*.iso') { continue }
 				Write-Log "Checking network path: $Path"
 				if (Test-Path $Path -ErrorAction SilentlyContinue) {
 					$NetworkSetupPath = $Path
@@ -3573,9 +3581,10 @@ Function Update-WindowsTo11 {
 				Write-Log "No usable network path found. Falling back to ISO download..." -Level "WARNING"
 			}
 
-			# Check for an existing ISO first
-			Write-Log "Checking for existing Windows 11 ISO in $ITFolder\Downloads..."
-			$ExistingISO = Get-ChildItem -Path "$ITFolder\Downloads" -Filter "Win11*.iso" -ErrorAction SilentlyContinue |
+			# Check for an existing ISO first. Only a 26H2 ISO counts: an older one left
+			# over in Downloads (e.g. 25H2) would reinstall the release the machine is on.
+			Write-Log "Checking for existing Windows 11 26H2 ISO in $ITFolder\Downloads..."
+			$ExistingISO = Get-ChildItem -Path "$ITFolder\Downloads" -Filter "Win11_26H2*.iso" -ErrorAction SilentlyContinue |
 				Where-Object { $_.Length -gt 4GB } |
 				Sort-Object LastWriteTime -Descending |
 				Select-Object -First 1
@@ -3584,7 +3593,38 @@ Function Update-WindowsTo11 {
 				$IsoPath = $ExistingISO.FullName
 				$IsoSizeGB = [math]::Round($ExistingISO.Length / 1GB, 2)
 				Write-Log "Found existing ISO: $IsoPath ($IsoSizeGB GB) -- skipping download" -Level "SUCCESS"
-			} else {
+			}
+
+			# Next, copy an ISO from a network share (skipped when -DownloadUrl is provided)
+			if (-not $IsoPath -and -not $DownloadUrl) {
+				foreach ($Path in ($NetworkPaths | Where-Object { $_ -like '*.iso' })) {
+					Write-Log "Checking network ISO: $Path"
+					if (-not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction SilentlyContinue)) { continue }
+
+					$DownloadsFolder = "$ITFolder\Downloads"
+					if (-not (Test-Path -LiteralPath $DownloadsFolder)) {
+						New-Item -Path $DownloadsFolder -ItemType Directory -Force | Out-Null
+					}
+					$LocalIso = Join-Path $DownloadsFolder (Split-Path -Path $Path -Leaf)
+					# Copy under a temporary name and rename only once complete, so a copy
+					# cut short (reboot, killed task) never leaves a partial file that a
+					# later run would pick up as a good existing ISO.
+					$PartialIso = "$LocalIso.partial"
+					try {
+						Write-Log "Copying ISO from network share to $LocalIso (this may take a while)..."
+						Copy-Item -LiteralPath $Path -Destination $PartialIso -Force -ErrorAction Stop
+						Move-Item -LiteralPath $PartialIso -Destination $LocalIso -Force -ErrorAction Stop
+						$IsoPath = $LocalIso
+						Write-Log "ISO copied from network share: $IsoPath" -Level "SUCCESS"
+						break
+					} catch {
+						Write-Log "Failed to copy network ISO: $($_.Exception.Message)" -Level "WARNING"
+						Remove-Item -LiteralPath $PartialIso -Force -ErrorAction SilentlyContinue
+					}
+				}
+			}
+
+			if (-not $IsoPath) {
 				Write-Log "No suitable existing ISO found. Downloading..."
 
 				$UsedMirrorFallback = $false
@@ -3614,16 +3654,23 @@ Function Update-WindowsTo11 {
 					# falls through to the mirror below instead of aborting the whole upgrade.
 					$Win11URL = $null
 					try {
-						$FidoOutput = & $TempFidoScript -Win "Windows 11" -Rel "25H2" -Ed "Pro" -Lang "English" -Arch "x64" -PlatformArch "x64" -GetUrl -Locale "en-US"
+						$FidoOutput = & $TempFidoScript -Win "Windows 11" -Rel "26H2" -Ed "Pro" -Lang "English" -Arch "x64" -PlatformArch "x64" -GetUrl -Locale "en-US"
 						# Fido may emit multiple lines; extract the last one as the URL
 						$Win11URL = if ($FidoOutput -is [array]) { $FidoOutput[-1] } else { $FidoOutput }
 					} catch {
 						Write-Log "Fido invocation failed: $($_.Exception.Message)" -Level "WARNING"
 					}
+					# Fido prints errors (e.g. an unknown release) as plain text, so only
+					# accept an https URL; anything else falls through to the mirror.
+					$Win11URL = "$Win11URL".Trim()
+					if ($Win11URL -and $Win11URL -notmatch '^https://') {
+						Write-Log "Fido did not return a URL (got: $Win11URL)" -Level "WARNING"
+						$Win11URL = $null
+					}
 
 					if (-not $Win11URL) {
 						Write-Log "Fido failed to generate URL. Using MauleTech mirror as fallback." -Level "WARNING"
-						$Win11URL = "https://files.mauletech.com/files/ISOs/Win11_25H2_English_x64.iso?dl"
+						$Win11URL = "https://files.mauletech.com/files/ISOs/Win11_26H2_English_x64.iso?dl"
 						$UsedMirrorFallback = $true
 					}
 				}
@@ -3636,7 +3683,7 @@ Function Update-WindowsTo11 {
 				}
 				if ($UsedMirrorFallback) {
 					# Only validate checksum when using the known MauleTech mirror
-					$DownloadArgs.Checksum     = "D141F6030FED50F75E2B03E1EB2E53646C4B21E5386047CB860AF5223F102A32"
+					$DownloadArgs.Checksum     = "BD4307DF32BC8AF33B39CCECB1174AEB345386630F89A2B86C7A4E36B55EA650"
 					$DownloadArgs.ChecksumType = "SHA256"
 				}
 				$DownloadResult = Get-FileDownload @DownloadArgs

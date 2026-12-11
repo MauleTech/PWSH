@@ -6764,6 +6764,37 @@ Function Get-CrocPath {
     return $path
 }
 
+Function Get-WinGetPath {
+	<#
+	.SYNOPSIS
+		Returns the full path to winget.exe, including when running as SYSTEM.
+	.DESCRIPTION
+		Returns the winget.exe on PATH when there is one. winget is not on PATH for SYSTEM or RMM
+		sessions, so otherwise it looks in the App Installer package folders under
+		$env:ProgramFiles\WindowsApps and returns the newest version found.
+		Returns nothing when winget cannot be found.
+	.EXAMPLE
+		Get-WinGetPath
+	.EXAMPLE
+		$WinGet = Get-WinGetPath; if ($WinGet) { & $WinGet --version }
+	.OUTPUTS
+		System.String. The full path to winget.exe, or nothing.
+	#>
+	[CmdletBinding()]
+	[OutputType([string])]
+	param()
+
+	$Cmd = Get-Command -Name winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+	if ($Cmd) { return $Cmd.Source }
+	# Folder names look like Microsoft.DesktopAppInstaller_1.29.70.0_x64__8wekyb3d8bbwe, so sort by the parsed version
+	$Hit = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue |
+		Sort-Object -Descending -Property @{ Expression = {
+			$V = $null
+			if ([version]::TryParse(($_.Directory.Name -split '_')[1], [ref]$V)) { $V } else { [version]'0.0' }
+		} } | Select-Object -First 1
+	if ($Hit) { return $Hit.FullName }
+}
+
 # SIG # Begin signature block
 # MIIoCgYJKoZIhvcNAQcCoIIn+zCCJ/cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG

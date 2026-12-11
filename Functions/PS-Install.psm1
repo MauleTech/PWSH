@@ -318,6 +318,172 @@ function Install-ClaudeCode {
 	}
 }
 
+Function Install-ClaudeDesktopPrereqs {
+	<#
+	.SYNOPSIS
+		Installs or updates machine-wide prerequisites for Claude Desktop add-ons (Windows-MCP, Code sessions, npx MCP servers, Cowork).
+	.DESCRIPTION
+		Components:
+		  WindowsMcp - Python 3.13+ and uv, via Install-WindowsMcpPrereqs.
+		  Git        - Git for Windows (Git.Git), which Claude Desktop needs for Code sessions that use
+		               a Git worktree (and for every Code session before version 2.9939.2).
+		  NodeJS     - Node.js LTS (OpenJS.NodeJS.LTS), for MCP servers configured to launch with npx.
+		  Cowork     - Enables the Virtual Machine Platform feature. Needs a restart, and on RDS or VDI
+		               only works if the host exposes nested virtualization.
+
+		Everything installs machine-wide with winget --scope machine (or to Program Files for uv), so
+		every RDS user gets the same tools. Safe to re-run: installed components are skipped unless
+		-Update is used.
+
+		With -Update, installed winget packages are upgraded, and uv is reinstalled only when a newer
+		GitHub release exists and no uv or uvx process is running (a running Windows-MCP server locks
+		uvx.exe; the next run retries).
+
+		Supports -WhatIf. Works as an administrator or as SYSTEM (scheduled task or RMM). Run from
+		64-bit Windows PowerShell 5.1.
+	.PARAMETER Component
+		Which prerequisites to handle. Default: WindowsMcp, Git. Add NodeJS or Cowork as needed.
+	.PARAMETER Update
+		Upgrade components that are already installed.
+	.EXAMPLE
+		Install-ClaudeDesktopPrereqs
+	.EXAMPLE
+		Install-ClaudeDesktopPrereqs -Component WindowsMcp, Git, NodeJS -Verbose
+	.EXAMPLE
+		Install-ClaudeDesktopPrereqs -Update -WhatIf
+	.NOTES
+		Sources: https://github.com/CursorTouch/Windows-MCP (Python 3.13+, uv)
+		         https://claude.com/docs/government/deploy-desktop/windows-checklist (Git for Code, Virtual Machine Platform for Cowork)
+	.OUTPUTS
+		System.Boolean. $true when every requested component succeeded.
+	#>
+	[CmdletBinding(SupportsShouldProcess)]
+	[OutputType([bool])]
+	param(
+		[ValidateSet('WindowsMcp', 'Git', 'NodeJS', 'Cowork')]
+		[string[]]$Component = @('WindowsMcp', 'Git'),
+
+		[switch]$Update
+	)
+
+	function Invoke-ClaudeWinGet {
+		[CmdletBinding(SupportsShouldProcess)]
+		param([string]$WinGet, [string]$Id, [string]$TestPath, [switch]$Upgrade)
+		$Installed = Test-Path -LiteralPath $TestPath
+		if ($Installed -and -not $Upgrade) {
+			Write-Host "$Id already installed." -ForegroundColor Green
+			return $true
+		}
+		if ($Installed) {
+			if (-not $PSCmdlet.ShouldProcess($Id, 'winget upgrade')) { return $true }
+			Write-Host "Checking $Id for updates..." -ForegroundColor Cyan
+			& $WinGet upgrade --id $Id --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
+		} else {
+			if (-not $PSCmdlet.ShouldProcess($Id, 'winget install (scope machine)')) { return $true }
+			Write-Host "Installing $Id for all users..." -ForegroundColor Cyan
+			& $WinGet install --id $Id --exact --source winget --scope machine --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
+		}
+		# -1978335189 (0x8A15002B) = no applicable update, -1978335135 (0x8A150061) = already installed
+		if ($LASTEXITCODE -notin 0, -1978335189, -1978335135) {
+			Write-Host "winget exited with code $LASTEXITCODE for $Id." -ForegroundColor Red
+			return $false
+		}
+		if (-not (Test-Path -LiteralPath $TestPath)) {
+			Write-Host "$Id did not install to the expected path ($TestPath)." -ForegroundColor Red
+			return $false
+		}
+		Write-Verbose "$Id OK at $TestPath"
+		return $true
+	}
+
+	if (-not (Test-IsAdmin)) {
+		Write-Host "Install-ClaudeDesktopPrereqs must be run as Administrator." -ForegroundColor Red
+		return $false
+	}
+	if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+		Write-Host "Run this from 64-bit PowerShell ($env:SystemRoot\sysnative\WindowsPowerShell\v1.0\powershell.exe)." -ForegroundColor Red
+		return $false
+	}
+	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+	$AllOk = $true
+
+	#region WindowsMcp (Python + uv)
+	if ($Component -contains 'WindowsMcp') {
+		try {
+			$UvExe = Join-Path $env:ProgramFiles 'uv\uv.exe'
+			$ForceUv = $false
+			if ($Update -and (Test-Path -LiteralPath $UvExe)) {
+				$Installed = $null
+				if ((& $UvExe --version) -match '(\d+\.\d+\.\d+)') { $Installed = [version]$Matches[1] }
+				$Response = [System.Net.WebRequest]::Create('https://github.com/astral-sh/uv/releases/latest').GetResponse()
+				try { $LatestTag = $Response.ResponseUri.Segments[-1] } finally { $Response.Dispose() }
+				$Latest = $null
+				if (-not [version]::TryParse($LatestTag, [ref]$Latest)) { throw "Unexpected uv release tag: $LatestTag" }
+				Write-Verbose "uv installed $Installed, latest $Latest"
+				if ($Installed -and $Latest -gt $Installed) {
+					if (Get-Process -Name uv, uvx -ErrorAction SilentlyContinue) {
+						Write-Host "uv $Latest is available, but uv/uvx is running (likely Windows-MCP in a user session). Skipping until next run." -ForegroundColor Yellow
+					} else {
+						$ForceUv = $true
+					}
+				}
+			}
+			$Result = Install-WindowsMcpPrereqs -Force:$ForceUv -ErrorAction Stop
+			Write-Verbose ("Python: {0}  uv: {1}" -f $Result.Python, $Result.Uv)
+			if ($Update -and $Result.PythonPath) {
+				$WinGet = Get-WinGetPath
+				if ($WinGet) {
+					# Picks up Python 3.13.x patch releases
+					if (-not (Invoke-ClaudeWinGet -WinGet $WinGet -Id 'Python.Python.3.13' -TestPath $Result.PythonPath -Upgrade)) { $AllOk = $false }
+				}
+			}
+		} catch {
+			Write-Host "Windows-MCP prerequisites failed: $($_.Exception.Message)" -ForegroundColor Red
+			$AllOk = $false
+		}
+	}
+	#endregion
+
+	#region Git and Node.js via winget
+	$WinGetTargets = @()
+	if ($Component -contains 'Git') { $WinGetTargets += @{ Id = 'Git.Git'; Path = "$env:ProgramFiles\Git\cmd\git.exe" } }
+	if ($Component -contains 'NodeJS') { $WinGetTargets += @{ Id = 'OpenJS.NodeJS.LTS'; Path = "$env:ProgramFiles\nodejs\node.exe" } }
+	if ($WinGetTargets) {
+		$WinGet = Get-WinGetPath
+		if (-not $WinGet) {
+			Write-Host "winget is not available. Run Install-WinGet as a logged-on administrator first." -ForegroundColor Red
+			$AllOk = $false
+		} else {
+			foreach ($Target in $WinGetTargets) {
+				if (-not (Invoke-ClaudeWinGet -WinGet $WinGet -Id $Target.Id -TestPath $Target.Path -Upgrade:$Update)) { $AllOk = $false }
+			}
+		}
+	}
+	#endregion
+
+	#region Cowork (Virtual Machine Platform)
+	if ($Component -contains 'Cowork') {
+		$Feature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -ErrorAction SilentlyContinue
+		if (-not $Feature) {
+			Write-Host "Virtual Machine Platform is not available on this OS, so Cowork cannot run here." -ForegroundColor Yellow
+		} elseif ($Feature.State -eq 'Enabled') {
+			Write-Host "Virtual Machine Platform already enabled." -ForegroundColor Green
+		} elseif ($PSCmdlet.ShouldProcess('VirtualMachinePlatform', 'Enable Windows optional feature')) {
+			try {
+				$Enable = Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart -ErrorAction Stop
+				Write-Host "Virtual Machine Platform enabled." -ForegroundColor Green
+				if ($Enable.RestartNeeded) { Write-Host "A restart is required before Cowork can use it. Schedule one; this function does not restart." -ForegroundColor Yellow }
+			} catch {
+				Write-Host "Could not enable Virtual Machine Platform: $($_.Exception.Message)" -ForegroundColor Red
+				$AllOk = $false
+			}
+		}
+	}
+	#endregion
+
+	return $AllOk
+}
+
 Function Install-NetExtender {
 	$App = Get-WmiObject -Class Win32_Product | Where-Object -Property "Name" -Like "*NetExtender*"
 
@@ -1625,19 +1791,6 @@ Function Install-WindowsMcpPrereqs {
 		[ValidateNotNullOrEmpty()][string]$UvDir = (Join-Path -Path $env:ProgramFiles -ChildPath 'uv'),
 		[switch]$Force
 	)
-
-	Function Get-WinGetPath {
-		$Cmd = Get-Command -Name winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-		If ($Cmd) { Return $Cmd.Source }
-		# winget is not on PATH for SYSTEM / RMM sessions, so look in the App Installer package folder.
-		# Folder names look like Microsoft.DesktopAppInstaller_1.29.70.0_x64__8wekyb3d8bbwe, so sort by the parsed version.
-		$Hit = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue |
-			Sort-Object -Descending -Property @{ Expression = {
-				$V = $null
-				If ([version]::TryParse(($_.Directory.Name -split '_')[1], [ref]$V)) { $V } Else { [version]'0.0' }
-			} } | Select-Object -First 1
-		If ($Hit) { Return $Hit.FullName }
-	}
 
 	Function Get-MachinePython {
 		Param([version]$Minimum)

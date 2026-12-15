@@ -4,8 +4,8 @@ function Update-ClaudeCode {
 		Updates the system-wide Claude Code install to the newest version on its channel.
 	.DESCRIPTION
 		Compares the installed version with the newest version on the release channel (from
-		the npm registry) and reinstalls with Install-ClaudeCode -Force when the installed
-		version is older. Versions are compared numerically, so a newer local build is never
+		downloads.claude.ai, or the npm registry as a fallback) and reinstalls with
+		Install-ClaudeCode -Force when the installed version is older. Versions are compared numerically, so a newer local build is never
 		treated as out of date.
 
 		The channel is the one recorded at install time unless -Channel is given. Passing a
@@ -66,7 +66,7 @@ function Update-ClaudeCode {
 		$NeedsUpdate = $true
 	} elseif (-not $Info.Latest) {
 		if (-not $Quiet) {
-			Write-Host "[!] Could not check for updates (npm registry unreachable). Installed: $($Info.Current)" -ForegroundColor Yellow
+			Write-Host "[!] Could not check for updates (downloads.claude.ai and the npm registry unreachable). Installed: $($Info.Current)" -ForegroundColor Yellow
 			Write-Host "    Use -Force to reinstall anyway." -ForegroundColor Yellow
 		}
 		return $false

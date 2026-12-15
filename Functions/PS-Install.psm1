@@ -101,21 +101,23 @@ function Install-ClaudeCode {
 		Installs Claude Code system-wide to $ITFolder\ClaudeCode.
 	.DESCRIPTION
 		Installs Claude Code for all users on the machine:
-		1. Runs the official native installer (https://claude.ai/install.ps1), hash-checked by
-		   Invoke-ValidatedDownload, in a separate PowerShell process. The installer puts
-		   claude.exe in the current user's profile (%USERPROFILE%\.local\bin).
-		2. Checks that claude.exe has a valid Authenticode signature from "Anthropic, PBC".
-		3. Copies only claude.exe to $ITFolder\ClaudeCode. The folder is locked down so only
-		   Administrators and SYSTEM can change it; other users can read and run it. The copy
-		   is checked again after it lands.
+		1. Asks downloads.claude.ai for the current version on the release channel, and reads
+		   that version's release manifest for the SHA256 of claude.exe.
+		2. Downloads claude.exe (x64 or ARM64) straight from downloads.claude.ai, then checks
+		   its SHA256 against the manifest and its Authenticode signature ("Anthropic, PBC").
+		3. Copies it to $ITFolder\ClaudeCode. The folder is locked down so only Administrators
+		   and SYSTEM can change it; other users can read and run it. The copy is checked
+		   again after it lands.
 		4. Adds the folder to the system PATH, keeping existing %VARIABLE% entries intact.
 		5. Turns off the built-in background auto-updater for all users (see
 		   Set-ClaudeCodeAutoUpdate), so updates come from Update-ClaudeCode.
-		6. Removes the per-user copy the installer left in the current profile
-		   (see Remove-ClaudeCodeUserInstall).
 
-		The existing install is only replaced once the new claude.exe has passed the
-		signature check. Each user still signs in separately (credentials are per-user).
+		This does not run Anthropic's install.ps1, so nothing is installed into the admin's own
+		profile, no remote script runs as admin, and changes to that script cannot break this
+		function. It runs without prompts, so it works over PowerShell remoting and from RMM.
+
+		The existing install is only replaced once the new claude.exe has passed both checks.
+		Each user still signs in separately (credentials are per-user).
 	.PARAMETER Force
 		Reinstall even if already installed.
 	.PARAMETER Channel
@@ -130,7 +132,8 @@ function Install-ClaudeCode {
 	.EXAMPLE
 		Install-ClaudeCode -Channel stable
 	.NOTES
-		Requires: Administrator privileges, Windows 10 1809+ or Server 2019+, PowerShell 5.1+
+		Requires: Administrator privileges, 64-bit Windows 10 1809+ or Server 2019+, PowerShell 5.1+
+		Network: downloads.claude.ai
 		Reference: https://code.claude.com/docs/en/setup
 	.OUTPUTS
 		System.Boolean. $true if Claude Code is installed when the function finishes.
@@ -172,6 +175,19 @@ function Install-ClaudeCode {
 		return $false
 	}
 
+	# Platform. A 32-bit PowerShell on 64-bit Windows reports x86 in PROCESSOR_ARCHITECTURE
+	# and the real architecture in PROCESSOR_ARCHITEW6432.
+	$Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+	switch ($Arch) {
+		'AMD64' { $Platform = 'win32-x64' }
+		'ARM64' { $Platform = 'win32-arm64' }
+		default {
+			Write-Host "[!] Claude Code needs 64-bit Windows (x64 or ARM64). This machine reports: $Arch" -ForegroundColor Red
+			return $false
+		}
+	}
+	$BaseUrl = 'https://downloads.claude.ai/claude-code-releases'
+
 	# Add TLS 1.2 (3072) to whatever protocols the session already allows
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]3072
 
@@ -179,43 +195,28 @@ function Install-ClaudeCode {
 	Write-Host "Install location: $ClaudeFolder" -ForegroundColor White
 	Write-Host "Release channel:  $Channel" -ForegroundColor White
 
-	$TempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-install-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
+	$TempExe = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-{0}.exe" -f [guid]::NewGuid().ToString('N'))
+	$PrevProgress = $ProgressPreference
 	try {
-		Write-Host "`nStep 1: Running official installer..." -ForegroundColor Yellow
-
-		# Clear out any per-user copy first, so the copy found below is the one just installed
-		$null = Remove-ClaudeCodeUserInstall
-		if (Test-Path -LiteralPath $Paths.UserBinExe) {
-			throw "Could not remove the existing per-user copy at $($Paths.UserBinExe). Close any Claude Code session running from it and try again."
+		Write-Host "`nStep 1: Looking up the $Channel release..." -ForegroundColor Yellow
+		$Version = ([string](Invoke-RestMethod -Uri "$BaseUrl/$Channel" -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop)).Trim()
+		if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+			throw "Unexpected answer for the $Channel version from downloads.claude.ai. The site may be blocked by a firewall or web filter."
 		}
+		$Manifest = Invoke-RestMethod -Uri "$BaseUrl/$Version/manifest.json" -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+		$Expected = [string]$Manifest.platforms.$Platform.checksum
+		if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { throw "The release manifest for $Version has no SHA256 for $Platform." }
+		Write-Host " [OK] Version $Version ($Platform)" -ForegroundColor Green
 
-		$null = Invoke-ValidatedDownload -Uri 'https://claude.ai/install.ps1' -OutFile $TempScript
-
-		# Run in a separate process so the installer's output and any "exit" in it cannot
-		# end this session or end up in this function's return value
-		$PSExe = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
-		# A 32-bit session (common with RMM agents) would start a 32-bit installer on 64-bit
-		# Windows; sysnative reaches the 64-bit Windows PowerShell instead
-		if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-			$PSExe = Join-Path $env:windir 'sysnative\WindowsPowerShell\v1.0\powershell.exe'
-		}
-		& $PSExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $TempScript $Channel | Out-Host
-		Write-Verbose "Installer exit code: $LASTEXITCODE"
-
-		# The installer can report success without installing, so look for the file itself
-		$Candidates = @($Paths.UserBinExe, (Join-Path $Paths.LegacyUserFolder 'claude.exe'))
-		$SourceExe = $null
-		for ($i = 0; $i -lt 10 -and -not $SourceExe; $i++) {
-			$SourceExe = $Candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-			if (-not $SourceExe) { Start-Sleep -Seconds 1 }
-		}
-		if (-not $SourceExe) {
-			throw "Could not find claude.exe after running the installer. Looked in: $($Candidates -join ', ')"
-		}
-		Write-Host " [OK] Found at: $SourceExe" -ForegroundColor Green
-
-		Write-Host "`nStep 2: Checking the digital signature..." -ForegroundColor Yellow
-		$Signature = Test-ClaudeCodeSignature -Path $SourceExe
+		Write-Host "`nStep 2: Downloading and verifying claude.exe..." -ForegroundColor Yellow
+		# The progress bar slows large downloads a lot in Windows PowerShell 5.1
+		$ProgressPreference = 'SilentlyContinue'
+		Invoke-WebRequest -Uri "$BaseUrl/$Version/$Platform/claude.exe" -OutFile $TempExe -UseBasicParsing -ErrorAction Stop
+		$ProgressPreference = $PrevProgress
+		$Actual = (Get-FileHash -LiteralPath $TempExe -Algorithm SHA256).Hash
+		if ($Actual -ne $Expected) { throw "SHA256 of the downloaded claude.exe does not match the release manifest. Expected $Expected, got $Actual." }
+		Write-Host " [OK] SHA256 matches the release manifest" -ForegroundColor Green
+		$Signature = Test-ClaudeCodeSignature -Path $TempExe
 		if (-not $Signature.IsValid) { throw "Downloaded claude.exe failed the signature check: $($Signature.Reason)" }
 		Write-Host " [OK] Signed by Anthropic, PBC" -ForegroundColor Green
 
@@ -272,7 +273,7 @@ function Install-ClaudeCode {
 		}
 		Write-Host " [OK] Folder permissions restricted to Administrators and SYSTEM (Users: read/run)" -ForegroundColor Green
 
-		Copy-Item -LiteralPath $SourceExe -Destination $ClaudeExe -Force -ErrorAction Stop
+		Copy-Item -LiteralPath $TempExe -Destination $ClaudeExe -Force -ErrorAction Stop
 		Set-Content -LiteralPath $Paths.ChannelFile -Value $Channel -Encoding Ascii -ErrorAction Stop
 
 		# Check the copy that will actually run
@@ -297,13 +298,6 @@ function Install-ClaudeCode {
 			Write-Host " [!] Could not turn off the auto-updater. Users may get per-user copies in their profiles." -ForegroundColor Yellow
 		}
 
-		Write-Host "`nStep 6: Cleaning up user install..." -ForegroundColor Yellow
-		if (Remove-ClaudeCodeUserInstall) {
-			Write-Host " [OK] Cleaned up" -ForegroundColor Green
-		} else {
-			Write-Host " [!] Some per-user files could not be removed (see above)." -ForegroundColor Yellow
-		}
-
 		$Installed = (Get-ClaudeCodeVersionInfo -ClaudeExe $ClaudeExe -SkipLatest).Current
 		Write-Host "`n=== Installation Complete ===" -ForegroundColor Green
 		if ($Installed) { Write-Host "Version: $Installed ($Channel channel)" -ForegroundColor Gray }
@@ -314,7 +308,8 @@ function Install-ClaudeCode {
 		Write-Host "[!] Installation failed: $_" -ForegroundColor Red
 		return $false
 	} finally {
-		Remove-Item -LiteralPath $TempScript -Force -ErrorAction SilentlyContinue
+		$ProgressPreference = $PrevProgress
+		Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
 	}
 }
 

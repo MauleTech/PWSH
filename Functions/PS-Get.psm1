@@ -763,7 +763,9 @@ function Get-ClaudeCodeVersionInfo {
 	.DESCRIPTION
 		Reads the installed version from "claude --version", which prints the number followed
 		by " (Claude Code)", and takes only the number. Looks up the newest version for the
-		release channel from the npm registry's dist-tags for @anthropic-ai/claude-code.
+		release channel from downloads.claude.ai, the same place Install-ClaudeCode downloads
+		from. If that cannot be reached, the npm registry's dist-tags for
+		@anthropic-ai/claude-code are used instead.
 
 		Versions are compared as [version] objects, so UpdateAvailable is only $true when the
 		installed version is older than the channel's version, never when it is newer.
@@ -777,7 +779,7 @@ function Get-ClaudeCodeVersionInfo {
 	.PARAMETER SkipLatest
 		Only read the installed version; make no network call.
 	.PARAMETER TimeoutSec
-		Timeout for the npm registry request, in seconds. Default 5.
+		Timeout for each lookup request, in seconds. Default 5.
 	.EXAMPLE
 		Get-ClaudeCodeVersionInfo
 	.EXAMPLE
@@ -822,11 +824,19 @@ function Get-ClaudeCodeVersionInfo {
 		try {
 			# Add TLS 1.2 (3072) to whatever protocols the session already allows
 			[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]3072
-			$Tags = Invoke-RestMethod -Uri 'https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
-			$Tag = [string]$Tags.$Channel
-			if ($Tag -match '^(\d+\.\d+\.\d+)') { $Latest = [version]$Matches[1] }
+			$Tag = ([string](Invoke-RestMethod -Uri "https://downloads.claude.ai/claude-code-releases/$Channel" -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop)).Trim()
+			if ($Tag -match '^(\d+\.\d+\.\d+)$') { $Latest = [version]$Matches[1] }
 		} catch {
-			Write-Verbose "Could not query the npm registry: $_"
+			Write-Verbose "Could not query downloads.claude.ai: $_"
+		}
+		if (-not $Latest) {
+			try {
+				$Tags = Invoke-RestMethod -Uri 'https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+				$Tag = [string]$Tags.$Channel
+				if ($Tag -match '^(\d+\.\d+\.\d+)') { $Latest = [version]$Matches[1] }
+			} catch {
+				Write-Verbose "Could not query the npm registry: $_"
+			}
 		}
 	}
 

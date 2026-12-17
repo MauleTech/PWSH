@@ -2550,6 +2550,9 @@ Function Update-ScreenConnect {
 		    Results: SUCCESS, CURRENT, PENDING, BLOCKED, SKIPPED, FAILED
 		  $ITFolder\Logs\ScreenConnect-Install.log     (worker log, appended)
 		  $ITFolder\Logs\ScreenConnect-MSI-*.log       (verbose MSI log for each attempt)
+		The MSI and the worker script are kept in $env:ProgramFiles\MauleTech\ScreenConnect, which is
+		locked to Administrators and SYSTEM because the scheduled task runs them as SYSTEM. The worker
+		checks the MSI hash again before each attempt.
 		Other ScreenConnect instances on the machine are ignored.
 	.PARAMETER Force
 		Repair the client even when the installed version matches the MSI (REINSTALL=ALL).
@@ -2590,11 +2593,37 @@ Function Update-ScreenConnect {
 	$ServiceName = "ScreenConnect Client ($InstanceId)"
 	$InstallURL  = 'https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi'
 	$InstallHash = 'E4B9B332772BE2799EF131A655F7BED59E8C708D3895D096CEF06548529E882D'
-	$WorkFolder  = Join-Path $Global:ITFolder 'ScreenConnect'
+	# The worker script and MSI run as SYSTEM, so they live in an admin-only folder. C:\IT is
+	# writable by Authenticated Users, which would let any user swap the MSI or script first.
+	$WorkFolder  = Join-Path $env:ProgramFiles 'MauleTech\ScreenConnect'
 	$LogFolder   = Join-Path $Global:ITFolder 'Logs'
 	$StatusFile  = Join-Path $LogFolder 'ScreenConnect-Install.status'
 	$TaskName    = 'MauleTech-ScreenConnectUpdate'
-	$null = New-Item -ItemType Directory -Path $WorkFolder, $LogFolder -Force
+	$null = New-Item -ItemType Directory -Path $LogFolder -Force
+
+	# Administrators and SYSTEM only, nothing inherited, owned by Administrators
+	Try {
+		if (-not (Test-Path -LiteralPath $WorkFolder)) {
+			$null = New-Item -ItemType Directory -Path $WorkFolder -Force -ErrorAction Stop
+		}
+		if ((Get-Item -LiteralPath $WorkFolder -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+			throw "$WorkFolder is a junction or symbolic link."
+		}
+		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
+		$Acl.SetAccessRuleProtection($true, $false)
+		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+		$Prop    = [System.Security.AccessControl.PropagationFlags]::None
+		foreach ($Sid in 'S-1-5-18', 'S-1-5-32-544') {
+			$Id = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Id, 'FullControl', $Inherit, $Prop, 'Allow')))
+		}
+		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+		Set-Acl -LiteralPath $WorkFolder -AclObject $Acl -ErrorAction Stop
+	} Catch {
+		Write-Host "Could not secure the work folder ${WorkFolder}: $_" -ForegroundColor Red
+		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED could not secure work folder: {1}' -f (Get-Date -Format 's'), $_)
+		return
+	}
 
 	# Installed version of the MauleTech instance, from the service executable
 	$ExistingService  = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
@@ -2722,6 +2751,7 @@ Function Update-ScreenConnect {
 			[string]$MsiPath,
 			[string]$ServiceName,
 			[string]$ExpectedVersion,
+			[string]$ExpectedHash,
 			[string]$LogFolder,
 			[string]$ExtraMsiArgs,
 			[int]$WaitForPid,
@@ -2746,6 +2776,7 @@ Function Update-ScreenConnect {
 		$ExitCode    = $null
 		$Result      = 'FAILED'
 		$BlockReason = $null
+		$FailReason  = $null
 		$StartTime   = Get-Date
 		Try {
 			Write-ScLog "=== ScreenConnect update started (worker PID $PID, expected version $ExpectedVersion) ===" 'Cyan'
@@ -2780,6 +2811,14 @@ Function Update-ScreenConnect {
 					if ($Waited -eq 0) { Write-ScLog 'Another Windows Installer transaction is running; waiting.' 'Yellow' }
 					Start-Sleep -Seconds 10
 					$Waited += 10
+				}
+
+				# Check the MSI again right before running it as SYSTEM
+				$NowHash = if (Test-Path -LiteralPath $MsiPath) { (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash } else { 'missing' }
+				if ($ExpectedHash -and $NowHash -ne $ExpectedHash) {
+					$FailReason = "MSI hash mismatch ($NowHash); not installing"
+					Write-ScLog $FailReason 'Red'
+					break
 				}
 
 				$MsiLog  = Join-Path $LogFolder ('ScreenConnect-MSI-{0}-{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Attempt)
@@ -2844,6 +2883,7 @@ Function Update-ScreenConnect {
 			$Color  = if ($Result -eq 'SUCCESS') { 'Green' } else { 'Red' }
 			$Status = '{0} {1} exit={2} service={3} version={4}' -f (Get-Date -Format 's'), $Result, $ExitCode, $State, $NowVersion
 			if ($BlockReason) { $Status += " reason=$BlockReason" }
+			elseif ($FailReason) { $Status += " reason=$FailReason" }
 			Write-ScLog "RESULT: $($Status.Substring(20))" $Color
 			Set-Content -LiteralPath $StatusFile -Value $Status
 
@@ -2861,6 +2901,7 @@ Function Update-ScreenConnect {
 		MsiPath         = $MsiPath
 		ServiceName     = $ServiceName
 		ExpectedVersion = "$MsiVersion"
+		ExpectedHash    = $InstallHash
 		LogFolder       = $LogFolder
 		ExtraMsiArgs    = $ExtraMsiArgs
 		WaitForPid      = 0
@@ -2898,7 +2939,7 @@ Function Update-ScreenConnect {
 		Set-Content -LiteralPath $ScriptPath -Value $Launcher -Encoding ASCII
 
 		Set-Content -LiteralPath $StatusFile -Value ('{0} PENDING handed off to scheduled task {1}' -f (Get-Date -Format 's'), $TaskName)
-		$TaskCommand = 'powershell.exe'
+		$TaskCommand = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 		$TaskArgs    = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
 		if (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue) {
 			$Action    = New-ScheduledTaskAction -Execute $TaskCommand -Argument $TaskArgs
@@ -2907,8 +2948,12 @@ Function Update-ScreenConnect {
 			$null = Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force -ErrorAction Stop
 			Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 		} else {
-			$null = & schtasks.exe /Create /TN $TaskName /TR "$TaskCommand $TaskArgs" /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F 2>&1
-			if ($LASTEXITCODE -ne 0) { throw "schtasks /Create failed with exit code $LASTEXITCODE" }
+			# Pass the command line as one string so the \" escapes inside /TR reach schtasks intact
+			$TaskRun = "$TaskCommand $($TaskArgs -replace '"', '\"')"
+			if ($TaskRun.Length -gt 261) { throw "The schtasks /TR value is $($TaskRun.Length) characters; the limit is 261." }
+			$CreateArgs = "/Create /TN `"$TaskName`" /TR `"$TaskRun`" /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F"
+			$Create = Start-Process -FilePath "$env:SystemRoot\System32\schtasks.exe" -ArgumentList $CreateArgs -Wait -PassThru -NoNewWindow
+			if ($Create.ExitCode -ne 0) { throw "schtasks /Create failed with exit code $($Create.ExitCode)" }
 			$null = & schtasks.exe /Run /TN $TaskName 2>&1
 			if ($LASTEXITCODE -ne 0) { throw "schtasks /Run failed with exit code $LASTEXITCODE" }
 		}
@@ -2919,6 +2964,12 @@ Function Update-ScreenConnect {
 		Write-Host "Could not create the update task: $_" -ForegroundColor Red
 		Write-Host 'Not running the install inline: from a ScreenConnect command it would deadlock and leave the client stopped.' -ForegroundColor Red
 		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED could not create scheduled task: {1}' -f (Get-Date -Format 's'), $_)
+		# Do not leave a half-created task behind; the schtasks fallback has a 23:59 trigger
+		Try {
+			Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+		} Catch {
+			$null = & schtasks.exe /Delete /TN $TaskName /F 2>&1
+		}
 	}
 }
 

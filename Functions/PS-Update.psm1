@@ -2625,10 +2625,12 @@ Function Update-ScreenConnect {
 		return
 	}
 
-	# Installed version of the MauleTech instance, from the service executable
-	$ExistingService  = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+	# Installed version of the MauleTech instance, from the service executable. The service and its
+	# command line are read without WMI, so a broken WMI repository cannot hide an installed client.
+	$ExistingService  = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+	$ServicePath      = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
 	$InstalledVersion = $null
-	if ($ExistingService -and $ExistingService.PathName -match '^"([^"]+)"') {
+	if ($ExistingService -and $ServicePath -match '^"([^"]+)"') {
 		$ServiceExe = $Matches[1]
 		if (Test-Path -LiteralPath $ServiceExe) {
 			$InstalledVersion = [version](Get-Item -LiteralPath $ServiceExe).VersionInfo.FileVersion
@@ -2682,7 +2684,7 @@ Function Update-ScreenConnect {
 	# FixupServiceArguments action keeps the old session ID but lets every value present in the
 	# MSI override the old one, and the BinCache MSI carries placeholder c= values ("SORT ME").
 	# Passing the MSI's own launch parameters with this machine's c= values preserves them.
-	if ($ExistingService -and $ExistingService.PathName -match '"\?([^"]*)"') {
+	if ($ExistingService -and $ServicePath -match '"\?([^"]*)"') {
 		$OldParts = $Matches[1] -split '&'
 		$OldCustom = @($OldParts | Where-Object { $_ -like 'c=*' })
 		Try {
@@ -2727,13 +2729,18 @@ Function Update-ScreenConnect {
 	# stop until it exits, so the worker waits for it. Backstage shells are not waited for: the
 	# service ends them itself when it stops.
 	$UnderScreenConnect = $false
+	$TreeUnknown        = $false
 	$CommandRootPid     = 0
 	$CurrentPid         = $PID
 	$Visited            = @{}
 	for ($Depth = 0; $Depth -lt 32 -and $CurrentPid -and -not $Visited.ContainsKey($CurrentPid); $Depth++) {
 		$Visited[$CurrentPid] = $true
 		$Proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$CurrentPid" -ErrorAction SilentlyContinue
-		if (-not $Proc) { break }
+		if (-not $Proc) {
+			# This process must exist, so WMI is not answering and the process tree is unknown
+			if ($Depth -eq 0) { $TreeUnknown = $true }
+			break
+		}
 		$Parent = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($Proc.ParentProcessId)" -ErrorAction SilentlyContinue
 		if ($Parent -and $Parent.Name -eq 'ScreenConnect.ClientService.exe' -and $Parent.ExecutablePath -like "*($InstanceId)*") {
 			$UnderScreenConnect = $true
@@ -2742,7 +2749,10 @@ Function Update-ScreenConnect {
 		}
 		$CurrentPid = [int]$Proc.ParentProcessId
 	}
-	Write-Verbose "Under ScreenConnect: $UnderScreenConnect. Command root PID: $CommandRootPid"
+	Write-Verbose "Under ScreenConnect: $UnderScreenConnect. Process tree unknown: $TreeUnknown. Command root PID: $CommandRootPid"
+	if ($TreeUnknown -and $ExistingService -and -not $NoDetach) {
+		Write-Host 'Could not read the process tree (WMI is not answering). Using the scheduled task to be safe.' -ForegroundColor Yellow
+	}
 
 	# The worker does the actual install. It runs inline or from a scheduled task, so it must be
 	# self-contained: no functions from this module are available to it.
@@ -2766,8 +2776,8 @@ Function Update-ScreenConnect {
 			Write-Host $Message -ForegroundColor $Color
 		}
 		function Get-ScVersion {
-			$Svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
-			if ($Svc -and $Svc.PathName -match '^"([^"]+)"' -and (Test-Path -LiteralPath $Matches[1])) {
+			$SvcPath = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+			if ($SvcPath -match '^"([^"]+)"' -and (Test-Path -LiteralPath $Matches[1])) {
 				return [version](Get-Item -LiteralPath $Matches[1]).VersionInfo.FileVersion
 			}
 			return $null
@@ -2891,7 +2901,7 @@ Function Update-ScreenConnect {
 				Try {
 					Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
 				} Catch {
-					$null = & schtasks.exe /Delete /TN $TaskName /F 2>&1
+					$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
 				}
 			}
 		}
@@ -2911,7 +2921,7 @@ Function Update-ScreenConnect {
 	$UseTask = $false
 	if ($Detach) {
 		$UseTask = $true
-	} elseif (-not $NoDetach -and $ExistingService -and $UnderScreenConnect) {
+	} elseif (-not $NoDetach -and $ExistingService -and ($UnderScreenConnect -or $TreeUnknown)) {
 		$UseTask = $true
 	}
 
@@ -2954,7 +2964,7 @@ Function Update-ScreenConnect {
 			$CreateArgs = "/Create /TN `"$TaskName`" /TR `"$TaskRun`" /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F"
 			$Create = Start-Process -FilePath "$env:SystemRoot\System32\schtasks.exe" -ArgumentList $CreateArgs -Wait -PassThru -NoNewWindow
 			if ($Create.ExitCode -ne 0) { throw "schtasks /Create failed with exit code $($Create.ExitCode)" }
-			$null = & schtasks.exe /Run /TN $TaskName 2>&1
+			$null = & "$env:SystemRoot\System32\schtasks.exe" /Run /TN $TaskName 2>&1
 			if ($LASTEXITCODE -ne 0) { throw "schtasks /Run failed with exit code $LASTEXITCODE" }
 		}
 		Write-Host "ScreenConnect update handed off to scheduled task '$TaskName'." -ForegroundColor Green
@@ -2968,7 +2978,7 @@ Function Update-ScreenConnect {
 		Try {
 			Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
 		} Catch {
-			$null = & schtasks.exe /Delete /TN $TaskName /F 2>&1
+			$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
 		}
 	}
 }

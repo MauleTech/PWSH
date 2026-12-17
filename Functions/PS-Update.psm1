@@ -2513,6 +2513,528 @@ Function Update-PWSH {
 
 }
 
+Function Update-ScreenConnect {
+	<#
+	.SYNOPSIS
+		Upgrades the MauleTech ScreenConnect client. Safe to push from the ScreenConnect server.
+	.DESCRIPTION
+		Downloads the MauleTech ScreenConnect client MSI from BinCache, verifies its SHA256 hash,
+		compares its version with the installed client and upgrades only when the installed client
+		is older (or repairs it with -Force). Machines that are already current are left alone.
+
+		Why this exists: a command pushed from the ScreenConnect server runs as a child of the
+		ScreenConnect client service, and the service will not stop while that command is running.
+		An upgrade has to stop the service, so running msiexec inline from a pushed command deadlocks
+		(MSI waits for the service, the service waits for the command, the command waits for msiexec).
+		After about 4 minutes the MSI fails with error 1921 / exit 1603, rolls back, and the service is
+		left stopped, so the machine drops offline.
+
+		When this function detects that it is running inside the MauleTech ScreenConnect client's
+		process tree, it hands the install to a one-time SYSTEM scheduled task and returns at once so
+		the pushed command can exit. The worker then:
+		  - waits for the pushed command process to exit
+		  - waits for any other Windows Installer transaction to finish
+		  - runs the MSI with a verbose log, retrying on 1618 and on error 1921
+		  - always makes sure the ScreenConnect service is running when it is done
+		  - removes its scheduled task
+
+		The machine's custom properties (Company, Site, and so on) are kept. Without this, the client
+		MSI replaces them with the placeholder values baked into the BinCache MSI ("SORT ME").
+
+		If the new client service is blocked from starting (MSI error 1920, for example Sophos flagging
+		the new ScreenConnect.ClientService.exe as a PUA), the MSI rolls back to the old client and the
+		status line says BLOCKED with the reason. Allow the new client in the security product and rerun.
+
+		Results are written to:
+		  $ITFolder\Logs\ScreenConnect-Install.status  (one line: time, result, exit code, service, version)
+		    Results: SUCCESS, CURRENT, PENDING, BLOCKED, SKIPPED, FAILED
+		  $ITFolder\Logs\ScreenConnect-Install.log     (worker log, appended)
+		  $ITFolder\Logs\ScreenConnect-MSI-*.log       (verbose MSI log for each attempt)
+		The MSI and the worker script are kept in $env:ProgramFiles\MauleTech\ScreenConnect, which is
+		locked to Administrators and SYSTEM because the scheduled task runs them as SYSTEM. The worker
+		checks the MSI hash again before each attempt.
+		Other ScreenConnect instances on the machine are ignored.
+	.PARAMETER Force
+		Repair the client even when the installed version matches the MSI (REINSTALL=ALL).
+		Downgrades are always refused.
+	.PARAMETER Detach
+		Always hand the install to the scheduled task worker, even when not running under ScreenConnect.
+	.PARAMETER NoDetach
+		Never use the scheduled task worker; run the install in this process. Do not use this from a
+		pushed ScreenConnect command, or it will deadlock as described above.
+	.EXAMPLE
+		Update-ScreenConnect
+		Upgrades the client if it is older than the BinCache MSI. From a pushed ScreenConnect command
+		this returns in a few seconds and the session disconnects briefly while the client is replaced.
+	.EXAMPLE
+		Update-ScreenConnect -Force
+		Repairs the client even if it is already on the current version.
+	.EXAMPLE
+		Get-Content C:\IT\Logs\ScreenConnect-Install.status
+		Push this a few minutes later to see the result on each machine.
+	.NOTES
+		MSI source:
+		https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi
+		When the BinCache MSI is updated after a server upgrade, update $InstallHash here and in
+		Install-ScreenConnect (PS-Install.psm1), or fresh installs fail with a checksum mismatch.
+	#>
+	[CmdletBinding(DefaultParameterSetName = 'Auto')]
+	param(
+		[switch]$Force,
+		[Parameter(ParameterSetName = 'Detach')]
+		[switch]$Detach,
+		[Parameter(ParameterSetName = 'NoDetach')]
+		[switch]$NoDetach
+	)
+
+	if (-not $Global:ITFolder) { $Global:ITFolder = "$env:SystemDrive\IT" }
+
+	# Only the MauleTech instance counts; other ScreenConnect instances may be installed on the machine
+	$InstanceId  = 'f07df9e5f6734da4'
+	$ServiceName = "ScreenConnect Client ($InstanceId)"
+	$InstallURL  = 'https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi'
+	$InstallHash = 'E4B9B332772BE2799EF131A655F7BED59E8C708D3895D096CEF06548529E882D'
+	# The worker script and MSI run as SYSTEM, so they live in an admin-only folder. C:\IT is
+	# writable by Authenticated Users, which would let any user swap the MSI or script first.
+	$WorkFolder  = Join-Path $env:ProgramFiles 'MauleTech\ScreenConnect'
+	$LogFolder   = Join-Path $Global:ITFolder 'Logs'
+	$StatusFile  = Join-Path $LogFolder 'ScreenConnect-Install.status'
+	$TaskName    = 'MauleTech-ScreenConnectUpdate'
+	$null = New-Item -ItemType Directory -Path $LogFolder -Force
+
+	# Administrators and SYSTEM only, nothing inherited, owned by Administrators
+	Try {
+		if (-not (Test-Path -LiteralPath $WorkFolder)) {
+			$null = New-Item -ItemType Directory -Path $WorkFolder -Force -ErrorAction Stop
+		}
+		if ((Get-Item -LiteralPath $WorkFolder -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+			throw "$WorkFolder is a junction or symbolic link."
+		}
+		$Acl = New-Object System.Security.AccessControl.DirectorySecurity
+		$Acl.SetAccessRuleProtection($true, $false)
+		$Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+		$Prop    = [System.Security.AccessControl.PropagationFlags]::None
+		foreach ($Sid in 'S-1-5-18', 'S-1-5-32-544') {
+			$Id = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+			$Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Id, 'FullControl', $Inherit, $Prop, 'Allow')))
+		}
+		$Acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+		Set-Acl -LiteralPath $WorkFolder -AclObject $Acl -ErrorAction Stop
+	} Catch {
+		Write-Host "Could not secure the work folder ${WorkFolder}: $_" -ForegroundColor Red
+		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED could not secure work folder: {1}' -f (Get-Date -Format 's'), $_)
+		return
+	}
+
+	# Installed version of the MauleTech instance, from the service executable. The service and its
+	# command line are read without WMI, so a broken WMI repository cannot hide an installed client.
+	$ExistingService  = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+	$ServicePath      = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+	$InstalledVersion = $null
+	if ($ExistingService -and $ServicePath -match '^"([^"]+)"') {
+		$ServiceExe = $Matches[1]
+		if (Test-Path -LiteralPath $ServiceExe) {
+			$InstalledVersion = [version](Get-Item -LiteralPath $ServiceExe).VersionInfo.FileVersion
+		}
+	}
+	Write-Verbose "Service '$ServiceName' found: $([bool]$ExistingService). Installed version: $InstalledVersion"
+
+	# If an earlier run's worker is still running, it would absorb this request with its own
+	# arguments, so stop here. Task Scheduler COM API: no WMI needed, state 4 = running.
+	$Scheduler = $null
+	Try {
+		$Scheduler = New-Object -ComObject Schedule.Service
+		$Scheduler.Connect()
+		$RunningTask = $null
+		Try { $RunningTask = $Scheduler.GetFolder('\').GetTask($TaskName) } Catch { $RunningTask = $null }
+		if ($RunningTask -and $RunningTask.State -eq 4) {
+			Write-Host "A ScreenConnect update is already running (scheduled task '$TaskName'). Check $StatusFile when it finishes." -ForegroundColor Yellow
+			Set-Content -LiteralPath $StatusFile -Value ('{0} PENDING already running in scheduled task {1}' -f (Get-Date -Format 's'), $TaskName)
+			return
+		}
+	} Catch {
+		Write-Verbose "Could not query the Task Scheduler: $_"
+	} Finally {
+		if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+	}
+
+	# Download and verify the MSI
+	Try {
+		Write-Host 'Downloading the ScreenConnect client installer.' -ForegroundColor Cyan
+		$Download = Get-FileDownload -URL $InstallURL -SaveToFolder $WorkFolder -Checksum $InstallHash
+		$MsiPath  = $Download[-1]
+		if (-not $MsiPath -or -not (Test-Path -LiteralPath $MsiPath)) { throw 'Download did not produce a file.' }
+	} Catch {
+		Write-Host "Error downloading the ScreenConnect installer: $_" -ForegroundColor Red
+		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED download error: {1}' -f (Get-Date -Format 's'), $_)
+		return
+	}
+
+	# Read MSI Property table values (ProductVersion, default service launch parameters)
+	function Get-MsiPropertyValue([string]$Path, [string]$Name) {
+		$Installer = $null; $Database = $null; $View = $null; $Record = $null
+		Try {
+			$Installer = New-Object -ComObject WindowsInstaller.Installer
+			$Database  = $Installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Installer, @($Path, 0))
+			$View      = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @("SELECT Value FROM Property WHERE Property='$Name'"))
+			$null      = $View.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $View, $null)
+			$Record    = $View.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $View, $null)
+			$Value     = if ($Record) { $Record.GetType().InvokeMember('StringData', 'GetProperty', $null, $Record, 1) } else { $null }
+			$null      = $View.GetType().InvokeMember('Close', 'InvokeMethod', $null, $View, $null)
+			return $Value
+		} Finally {
+			foreach ($ComObject in @($Record, $View, $Database, $Installer)) {
+				if ($ComObject) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) }
+			}
+		}
+	}
+
+	# Read the MSI ProductVersion so upgrade, repair and downgrade can be told apart
+	$MsiVersion = $null
+	Try {
+		$MsiVersion = [version](Get-MsiPropertyValue -Path $MsiPath -Name 'ProductVersion')
+	} Catch {
+		Write-Warning "Could not read the MSI version: $_"
+	}
+	Write-Host "Installed version: $(if ($InstalledVersion) { $InstalledVersion } else { 'none' })  MSI version: $MsiVersion" -ForegroundColor Cyan
+
+	$ExtraMsiArgs = ''
+
+	# Keep this machine's custom properties (Company, Site, ...). The client MSI's
+	# FixupServiceArguments action keeps the old session ID but lets every value present in the
+	# MSI override the old one, and the BinCache MSI carries placeholder c= values ("SORT ME").
+	# Passing the MSI's own launch parameters with this machine's c= values preserves them.
+	if ($ExistingService -and $ServicePath -match '"\?([^"]*)"') {
+		$OldParts = $Matches[1] -split '&'
+		$OldCustom = @($OldParts | Where-Object { $_ -like 'c=*' })
+		Try {
+			$MsiParams = Get-MsiPropertyValue -Path $MsiPath -Name 'SERVICE_CLIENT_LAUNCH_PARAMETERS'
+		} Catch {
+			$MsiParams = $null
+			Write-Warning "Could not read the MSI launch parameters: $_"
+		}
+		if ($OldCustom.Count -gt 0 -and $MsiParams -and $MsiParams -notmatch '"') {
+			$NewParts  = @($MsiParams -split '&' | Where-Object { $_ -notlike 'c=*' }) + $OldCustom
+			$NewParams = $NewParts -join '&'
+			$ExtraMsiArgs = "SERVICE_CLIENT_LAUNCH_PARAMETERS=`"$NewParams`""
+			Write-Host "Keeping custom properties: $(($OldCustom | ForEach-Object { [uri]::UnescapeDataString($_.Substring(2)) } | Where-Object { $_ }) -join ', ')" -ForegroundColor Cyan
+		} elseif ($OldCustom.Count -gt 0) {
+			Write-Warning 'Could not build launch parameters; custom properties may be reset to the MSI defaults.'
+		}
+	}
+	if ($InstalledVersion -and $MsiVersion) {
+		if ($InstalledVersion -gt $MsiVersion) {
+			Write-Host "The installed client ($InstalledVersion) is newer than the BinCache MSI ($MsiVersion). Not downgrading; update BinCache and `$InstallHash." -ForegroundColor Yellow
+			Set-Content -LiteralPath $StatusFile -Value ('{0} SKIPPED newer-than-msi version={1} msi={2}' -f (Get-Date -Format 's'), $InstalledVersion, $MsiVersion)
+			return
+		}
+		if ($InstalledVersion -eq $MsiVersion) {
+			if (-not $Force) {
+				Write-Host "ScreenConnect is already up to date ($InstalledVersion). Use -Force to repair." -ForegroundColor Green
+				Set-Content -LiteralPath $StatusFile -Value ('{0} CURRENT version={1}' -f (Get-Date -Format 's'), $InstalledVersion)
+				return
+			}
+			# Same ProductCode: a plain /i is a no-op maintenance run, so request a full repair
+			Write-Host 'Same version already installed. Repairing because -Force was given.' -ForegroundColor Yellow
+			$ExtraMsiArgs = ("$ExtraMsiArgs REINSTALL=ALL REINSTALLMODE=vamus").Trim()
+		} else {
+			Write-Host "Upgrading ScreenConnect from $InstalledVersion to $MsiVersion." -ForegroundColor Yellow
+		}
+	} elseif (-not $ExistingService) {
+		Write-Host 'ScreenConnect is not installed. Installing.' -ForegroundColor Yellow
+	}
+
+	# Are we running inside the MauleTech ScreenConnect client's process tree?
+	# CommandRootPid is the process the service started for this command; the service will not
+	# stop until it exits, so the worker waits for it. Backstage shells are not waited for: the
+	# service ends them itself when it stops.
+	$UnderScreenConnect = $false
+	$TreeUnknown        = $false
+	$CommandRootPid     = 0
+	$CurrentPid         = $PID
+	$Visited            = @{}
+	for ($Depth = 0; $Depth -lt 32 -and $CurrentPid -and -not $Visited.ContainsKey($CurrentPid); $Depth++) {
+		$Visited[$CurrentPid] = $true
+		$Proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$CurrentPid" -ErrorAction SilentlyContinue
+		if (-not $Proc) {
+			# This process must exist, so WMI is not answering and the process tree is unknown
+			if ($Depth -eq 0) { $TreeUnknown = $true }
+			break
+		}
+		$Parent = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($Proc.ParentProcessId)" -ErrorAction SilentlyContinue
+		if ($Parent -and $Parent.Name -eq 'ScreenConnect.ClientService.exe' -and $Parent.ExecutablePath -like "*($InstanceId)*") {
+			$UnderScreenConnect = $true
+			if ($Proc.Name -notlike 'ScreenConnect.*') { $CommandRootPid = [int]$Proc.ProcessId }
+			break
+		}
+		$CurrentPid = [int]$Proc.ParentProcessId
+	}
+	Write-Verbose "Under ScreenConnect: $UnderScreenConnect. Process tree unknown: $TreeUnknown. Command root PID: $CommandRootPid"
+	if ($TreeUnknown -and $ExistingService -and -not $NoDetach) {
+		Write-Host 'Could not read the process tree (WMI is not answering). Using the scheduled task to be safe.' -ForegroundColor Yellow
+	}
+
+	# The worker does the actual install. It runs inline or from a scheduled task, so it must be
+	# self-contained: no functions from this module are available to it.
+	$Worker = {
+		param(
+			[string]$MsiPath,
+			[string]$ServiceName,
+			[string]$ExpectedVersion,
+			[string]$ExpectedHash,
+			[string]$LogFolder,
+			[string]$ExtraMsiArgs,
+			[int]$WaitForPid,
+			[string]$TaskName
+		)
+		$null = New-Item -ItemType Directory -Path $LogFolder -Force
+		$LogFile    = Join-Path $LogFolder 'ScreenConnect-Install.log'
+		$StatusFile = Join-Path $LogFolder 'ScreenConnect-Install.status'
+		function Write-ScLog([string]$Message, [string]$Color = 'Gray') {
+			$Line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+			Add-Content -LiteralPath $LogFile -Value $Line
+			Write-Host $Message -ForegroundColor $Color
+		}
+		function Get-ScVersion {
+			$SvcPath = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+			if ($SvcPath -match '^"([^"]+)"' -and (Test-Path -LiteralPath $Matches[1])) {
+				return [version](Get-Item -LiteralPath $Matches[1]).VersionInfo.FileVersion
+			}
+			return $null
+		}
+
+		$ExitCode    = $null
+		$Result      = 'FAILED'
+		$BlockReason = $null
+		$FailReason  = $null
+		$StartTime   = Get-Date
+		Try {
+			Write-ScLog "=== ScreenConnect update started (worker PID $PID, expected version $ExpectedVersion) ===" 'Cyan'
+
+			# Let the pushed ScreenConnect command exit first, or the service cannot stop
+			if ($WaitForPid -gt 0) {
+				$Waited = 0
+				while ((Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue) -and $Waited -lt 300) {
+					if ($Waited -eq 0) { Write-ScLog "Waiting for the ScreenConnect command process (PID $WaitForPid) to exit." }
+					Start-Sleep -Seconds 2
+					$Waited += 2
+				}
+				if (Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue) {
+					Write-ScLog "Command process $WaitForPid still running after 300 seconds; continuing anyway." 'Yellow'
+				} else {
+					Write-ScLog 'Command process has exited.'
+				}
+			}
+
+			for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+				# Wait while another Windows Installer transaction is in progress
+				$Waited = 0
+				while ($Waited -lt 600) {
+					$Busy = $false
+					Try {
+						$Mutex = $null
+						if ([System.Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$Mutex)) { $Busy = $true; $Mutex.Dispose() }
+					} Catch {
+						$Busy = $true
+					}
+					if (-not $Busy) { break }
+					if ($Waited -eq 0) { Write-ScLog 'Another Windows Installer transaction is running; waiting.' 'Yellow' }
+					Start-Sleep -Seconds 10
+					$Waited += 10
+				}
+
+				# Check the MSI again right before running it as SYSTEM
+				$NowHash = if (Test-Path -LiteralPath $MsiPath) { (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash } else { 'missing' }
+				if ($ExpectedHash -and $NowHash -ne $ExpectedHash) {
+					$FailReason = "MSI hash mismatch ($NowHash); not installing"
+					Write-ScLog $FailReason 'Red'
+					break
+				}
+
+				$MsiLog  = Join-Path $LogFolder ('ScreenConnect-MSI-{0}-{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Attempt)
+				$MsiArgs = ("/i `"$MsiPath`" /qn /norestart /l*v `"$MsiLog`" $ExtraMsiArgs").Trim()
+				Write-ScLog "Attempt ${Attempt}: msiexec $MsiArgs"
+				$Process  = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $MsiArgs -Wait -PassThru
+				$ExitCode = $Process.ExitCode
+				Write-ScLog "msiexec exit code: $ExitCode"
+
+				if ($ExitCode -in @(0, 3010, 1641)) { break }
+				$Service1921 = (Test-Path -LiteralPath $MsiLog) -and (Select-String -LiteralPath $MsiLog -Pattern 'Error 1921' -SimpleMatch -Quiet)
+				if ($ExitCode -eq 1618) {
+					Write-ScLog 'Exit 1618: another installation is in progress. Retrying in 60 seconds.' 'Yellow'
+					Start-Sleep -Seconds 60
+				} elseif ($Service1921) {
+					Write-ScLog 'Error 1921: the ScreenConnect service could not be stopped. Retrying in 30 seconds.' 'Yellow'
+					Start-Sleep -Seconds 30
+				} else {
+					Write-ScLog "msiexec failed with $ExitCode. See $MsiLog" 'Red'
+					# Error 1920: the new service would not start. Usually security software
+					# blocking the new client executable; Sophos logs it as a PUA detection.
+					if ((Test-Path -LiteralPath $MsiLog) -and (Select-String -LiteralPath $MsiLog -Pattern 'Error 1920' -SimpleMatch -Quiet)) {
+						$BlockReason = 'new service failed to start (Error 1920)'
+						$AvEvent = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $StartTime } -ErrorAction SilentlyContinue |
+							Where-Object { $_.ProviderName -match 'Sophos' -and $_.Message -match 'ScreenConnect' } | Select-Object -First 1
+						if ($AvEvent) {
+							$BlockReason = 'blocked by ' + $AvEvent.ProviderName + ': ' + (($AvEvent.Message -replace '\s+', ' ').Trim())
+						}
+						Write-ScLog "Cause: $BlockReason" 'Red'
+					}
+					break
+				}
+			}
+		} Catch {
+			Write-ScLog "Worker error: $_" 'Red'
+		} Finally {
+			# Safety net: never leave the client stopped, whatever happened above
+			Try {
+				for ($Try = 1; $Try -le 6; $Try++) {
+					$Svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+					if (-not $Svc) { Write-ScLog "Service '$ServiceName' is not installed." 'Red'; break }
+					if ($Svc.Status -eq 'Running') { break }
+					if ($Svc.Status -in @('StopPending', 'StartPending')) {
+						Write-ScLog "Service is $($Svc.Status); waiting."
+						Start-Sleep -Seconds 10
+						continue
+					}
+					Write-ScLog "Service is $($Svc.Status); starting it (try $Try)." 'Yellow'
+					Try { Start-Service -Name $ServiceName -ErrorAction Stop } Catch { Write-ScLog "Start-Service failed: $_" 'Red'; Start-Sleep -Seconds 10 }
+				}
+			} Catch {
+				Write-ScLog "Service check error: $_" 'Red'
+			}
+
+			$Svc        = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+			$State      = if ($Svc) { [string]$Svc.Status } else { 'Missing' }
+			$NowVersion = Get-ScVersion
+			$ExitOk     = $ExitCode -in @(0, 3010, 1641)
+			$VersionOk  = (-not $ExpectedVersion) -or ("$NowVersion" -eq $ExpectedVersion)
+			if ($ExitOk -and ($State -eq 'Running') -and $VersionOk) { $Result = 'SUCCESS' }
+			elseif ($BlockReason) { $Result = 'BLOCKED' }
+			$Color  = if ($Result -eq 'SUCCESS') { 'Green' } else { 'Red' }
+			$Status = '{0} {1} exit={2} service={3} version={4}' -f (Get-Date -Format 's'), $Result, $ExitCode, $State, $NowVersion
+			if ($BlockReason) { $Status += " reason=$BlockReason" }
+			elseif ($FailReason) { $Status += " reason=$FailReason" }
+			Write-ScLog "RESULT: $($Status.Substring(20))" $Color
+			Set-Content -LiteralPath $StatusFile -Value $Status
+
+			if ($TaskName) {
+				Try {
+					Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+				} Catch {
+					$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
+				}
+			}
+		}
+	}
+
+	$WorkerArgs = @{
+		MsiPath         = $MsiPath
+		ServiceName     = $ServiceName
+		ExpectedVersion = "$MsiVersion"
+		ExpectedHash    = $InstallHash
+		LogFolder       = $LogFolder
+		ExtraMsiArgs    = $ExtraMsiArgs
+		WaitForPid      = 0
+		TaskName        = ''
+	}
+
+	$UseTask = $false
+	if ($Detach) {
+		$UseTask = $true
+	} elseif (-not $NoDetach -and $ExistingService -and ($UnderScreenConnect -or $TreeUnknown)) {
+		$UseTask = $true
+	}
+
+	if (-not $UseTask) {
+		if ($NoDetach -and $ExistingService -and $UnderScreenConnect) {
+			Write-Warning 'Running inline under the ScreenConnect client that is being replaced. This is likely to fail with error 1921.'
+		}
+		& $Worker @WorkerArgs
+		return
+	}
+
+	# Delete the update task through the Task Scheduler COM API (no WMI, no native stderr to trip
+	# a caller's ErrorActionPreference). A task that does not exist is not an error here.
+	function Remove-ScUpdateTask {
+		$Scheduler = $null
+		Try {
+			$Scheduler = New-Object -ComObject Schedule.Service
+			$Scheduler.Connect()
+			$Scheduler.GetFolder('\').DeleteTask($TaskName, 0)
+		} Catch {
+			Write-Verbose "Could not delete task '$TaskName' (it may not exist): $_"
+		} Finally {
+			if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+		}
+	}
+
+	# Hand off to a one-time SYSTEM scheduled task so this ScreenConnect command can exit
+	Try {
+		$WorkerArgs.WaitForPid = $CommandRootPid
+		$WorkerArgs.TaskName   = $TaskName
+		$ConfigPath = Join-Path $WorkFolder 'Update-ScreenConnect.json'
+		$ScriptPath = Join-Path $WorkFolder 'Update-ScreenConnect-Worker.ps1'
+		$WorkerArgs | ConvertTo-Json | Set-Content -LiteralPath $ConfigPath -Encoding ASCII
+		$Launcher = @(
+			"`$Config = Get-Content -LiteralPath '$($ConfigPath -replace "'", "''")' -Raw | ConvertFrom-Json"
+			'$WorkerArgs = @{}'
+			'$Config.PSObject.Properties | ForEach-Object { $WorkerArgs[$_.Name] = $_.Value }'
+			"& {$($Worker.ToString())} @WorkerArgs"
+		) -join "`r`n"
+		Set-Content -LiteralPath $ScriptPath -Value $Launcher -Encoding ASCII
+
+		Set-Content -LiteralPath $StatusFile -Value ('{0} PENDING handed off to scheduled task {1}' -f (Get-Date -Format 's'), $TaskName)
+		$TaskCommand = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+		$TaskArgs    = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
+		$Registered = $false
+		if (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue) {
+			# The ScheduledTasks cmdlets go through WMI/CIM; if they fail, fall back to the COM API
+			Try {
+				$Action    = New-ScheduledTaskAction -Execute $TaskCommand -Argument $TaskArgs -ErrorAction Stop
+				$Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
+				$Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ErrorAction Stop
+				$null = Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force -ErrorAction Stop
+				Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+				$Registered = $true
+			} Catch {
+				Write-Host "ScheduledTasks cmdlets failed ($_). Trying the Task Scheduler COM API." -ForegroundColor Yellow
+				Remove-ScUpdateTask
+			}
+		}
+		if (-not $Registered) {
+			# Task Scheduler COM API: no WMI needed, available on every supported Windows version, and
+			# sets the same battery and time-limit settings as the cmdlets. No trigger: run on demand.
+			$Scheduler = $null
+			Try {
+				$Scheduler = New-Object -ComObject Schedule.Service
+				$Scheduler.Connect()
+				$Definition = $Scheduler.NewTask(0)
+				$Definition.Settings.DisallowStartIfOnBatteries = $false
+				$Definition.Settings.StopIfGoingOnBatteries     = $false
+				$Definition.Settings.ExecutionTimeLimit         = 'PT1H'
+				$Definition.Principal.RunLevel                  = 1   # TASK_RUNLEVEL_HIGHEST
+				$ExecAction = $Definition.Actions.Create(0)           # TASK_ACTION_EXEC
+				$ExecAction.Path      = $TaskCommand
+				$ExecAction.Arguments = $TaskArgs
+				# 6 = TASK_CREATE_OR_UPDATE, 5 = TASK_LOGON_SERVICE_ACCOUNT
+				$ComTask = $Scheduler.GetFolder('\').RegisterTaskDefinition($TaskName, $Definition, 6, 'SYSTEM', $null, 5)
+				$null = $ComTask.Run($null)
+			} Finally {
+				if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+			}
+		}
+		Write-Host "ScreenConnect update handed off to scheduled task '$TaskName'." -ForegroundColor Green
+		Write-Host 'This ScreenConnect session will disconnect briefly while the client is replaced.' -ForegroundColor Yellow
+		Write-Host "Check the result in a few minutes with: Get-Content '$StatusFile'" -ForegroundColor Cyan
+	} Catch {
+		Write-Host "Could not create the update task: $_" -ForegroundColor Red
+		Write-Host 'Not running the install inline: from a ScreenConnect command it would deadlock and leave the client stopped.' -ForegroundColor Red
+		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED could not create scheduled task: {1}' -f (Get-Date -Format 's'), $_)
+		# Do not leave a half-created task behind
+		Remove-ScUpdateTask
+	}
+}
+
 Function Update-Windows {
 	<#
 	.SYNOPSIS

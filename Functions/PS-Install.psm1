@@ -769,12 +769,24 @@ Function Install-ScreenConnect {
 		Installs the ScreenConnect Remote Support Software
 	.Description
 		Installs ScreenConnect Remote Support Software from MauleTech BinCache
+		on machines that do not have the MauleTech instance yet.
+		To upgrade or repair an existing client, use Update-ScreenConnect. It is safe to push from the
+		ScreenConnect server and keeps the machine's custom properties.
 	.Parameter Force
-		Reinstalls ScreenConnect even if the MauleTech instance is already present.
+		If the MauleTech instance is already present, hands off to Update-ScreenConnect -Force, which
+		upgrades an older client or repairs a current one. Downgrades are refused.
 		Other ScreenConnect instances on the machine are ignored when deciding whether to install.
+	.EXAMPLE
+		Install-ScreenConnect
+		Installs the MauleTech ScreenConnect client if it is not already installed.
+	.EXAMPLE
+		Install-ScreenConnect -Force
+		Same as Update-ScreenConnect -Force when the client is already installed: upgrades or repairs it.
+		Check the result in C:\IT\Logs\ScreenConnect-Install.status.
 	.NOTES
 		Downloads and installs the ScreenConnect client from:
 		https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi
+		When the BinCache MSI is updated, update $InstallHash here and in Update-ScreenConnect (PS-Update.psm1).
 	#>
 	[cmdletbinding()]
 	param(
@@ -790,7 +802,10 @@ Function Install-ScreenConnect {
 	Write-Verbose "Looking for service '$ServiceName'. Found: $([bool]$ExistingService)"
 	If ($Force -or -not $ExistingService) {
 		If ($Force -and $ExistingService) {
-			Write-Host "Force flag specified. Reinstalling ScreenConnect." -ForegroundColor Yellow
+			# An inline msiexec from a pushed ScreenConnect command deadlocks the client service, so upgrades go through Update-ScreenConnect
+			Write-Host "Force flag specified. Handing off to Update-ScreenConnect -Force." -ForegroundColor Yellow
+			Update-ScreenConnect -Force
+			return
 		}
 		Write-Host "Installing ScreenConnect Remote Support Software." -ForegroundColor Green
 

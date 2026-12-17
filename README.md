@@ -196,6 +196,9 @@ Enable-SSL #Enables SSL Permanently
   Install-O365
   Install-O365ProofPointConnectors
   Install-ScreenConnect
+    # Upgrading an existing client? Use Update-ScreenConnect (below). It is safe to push from the
+    # ScreenConnect server; check C:\IT\Logs\ScreenConnect-Install.status afterwards. Expect BLOCKED
+    # on machines with the legacy Sophos Anti-Virus service (SAVService).
   Install-SophosConnect
   Install-SophosDnsCert
   Install-SophosEndpoint
@@ -355,6 +358,7 @@ Enable-SSL #Enables SSL Permanently
   Update-PowershellModules
   Update-PSWinGetPackages
   Update-PWSH
+  Update-ScreenConnect
   Update-Windows
   Update-WindowsApps
   Update-WindowsTo11

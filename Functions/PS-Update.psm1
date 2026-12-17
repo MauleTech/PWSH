@@ -2538,8 +2538,16 @@ Function Update-ScreenConnect {
 		  - always makes sure the ScreenConnect service is running when it is done
 		  - removes its scheduled task
 
+		The machine's custom properties (Company, Site, and so on) are kept. Without this, the client
+		MSI replaces them with the placeholder values baked into the BinCache MSI ("SORT ME").
+
+		If the new client service is blocked from starting (MSI error 1920, for example Sophos flagging
+		the new ScreenConnect.ClientService.exe as a PUA), the MSI rolls back to the old client and the
+		status line says BLOCKED with the reason. Allow the new client in the security product and rerun.
+
 		Results are written to:
 		  $ITFolder\Logs\ScreenConnect-Install.status  (one line: time, result, exit code, service, version)
+		    Results: SUCCESS, CURRENT, PENDING, BLOCKED, SKIPPED, FAILED
 		  $ITFolder\Logs\ScreenConnect-Install.log     (worker log, appended)
 		  $ITFolder\Logs\ScreenConnect-MSI-*.log       (verbose MSI log for each attempt)
 		Other ScreenConnect instances on the machine are ignored.
@@ -2611,27 +2619,58 @@ Function Update-ScreenConnect {
 		return
 	}
 
+	# Read MSI Property table values (ProductVersion, default service launch parameters)
+	function Get-MsiPropertyValue([string]$Path, [string]$Name) {
+		$Installer = $null; $Database = $null; $View = $null; $Record = $null
+		Try {
+			$Installer = New-Object -ComObject WindowsInstaller.Installer
+			$Database  = $Installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Installer, @($Path, 0))
+			$View      = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @("SELECT Value FROM Property WHERE Property='$Name'"))
+			$null      = $View.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $View, $null)
+			$Record    = $View.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $View, $null)
+			$Value     = if ($Record) { $Record.GetType().InvokeMember('StringData', 'GetProperty', $null, $Record, 1) } else { $null }
+			$null      = $View.GetType().InvokeMember('Close', 'InvokeMethod', $null, $View, $null)
+			return $Value
+		} Finally {
+			foreach ($ComObject in @($Record, $View, $Database, $Installer)) {
+				if ($ComObject) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) }
+			}
+		}
+	}
+
 	# Read the MSI ProductVersion so upgrade, repair and downgrade can be told apart
 	$MsiVersion = $null
-	$Installer = $null; $Database = $null; $View = $null; $Record = $null
 	Try {
-		$Installer = New-Object -ComObject WindowsInstaller.Installer
-		$Database  = $Installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Installer, @($MsiPath, 0))
-		$View      = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @("SELECT Value FROM Property WHERE Property='ProductVersion'"))
-		$null      = $View.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $View, $null)
-		$Record    = $View.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $View, $null)
-		if ($Record) { $MsiVersion = [version]$Record.GetType().InvokeMember('StringData', 'GetProperty', $null, $Record, 1) }
-		$null      = $View.GetType().InvokeMember('Close', 'InvokeMethod', $null, $View, $null)
+		$MsiVersion = [version](Get-MsiPropertyValue -Path $MsiPath -Name 'ProductVersion')
 	} Catch {
 		Write-Warning "Could not read the MSI version: $_"
-	} Finally {
-		foreach ($ComObject in @($Record, $View, $Database, $Installer)) {
-			if ($ComObject) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) }
-		}
 	}
 	Write-Host "Installed version: $(if ($InstalledVersion) { $InstalledVersion } else { 'none' })  MSI version: $MsiVersion" -ForegroundColor Cyan
 
 	$ExtraMsiArgs = ''
+
+	# Keep this machine's custom properties (Company, Site, ...). The client MSI's
+	# FixupServiceArguments action keeps the old session ID but lets every value present in the
+	# MSI override the old one, and the BinCache MSI carries placeholder c= values ("SORT ME").
+	# Passing the MSI's own launch parameters with this machine's c= values preserves them.
+	if ($ExistingService -and $ExistingService.PathName -match '"\?([^"]*)"') {
+		$OldParts = $Matches[1] -split '&'
+		$OldCustom = @($OldParts | Where-Object { $_ -like 'c=*' })
+		Try {
+			$MsiParams = Get-MsiPropertyValue -Path $MsiPath -Name 'SERVICE_CLIENT_LAUNCH_PARAMETERS'
+		} Catch {
+			$MsiParams = $null
+			Write-Warning "Could not read the MSI launch parameters: $_"
+		}
+		if ($OldCustom.Count -gt 0 -and $MsiParams -and $MsiParams -notmatch '"') {
+			$NewParts  = @($MsiParams -split '&' | Where-Object { $_ -notlike 'c=*' }) + $OldCustom
+			$NewParams = $NewParts -join '&'
+			$ExtraMsiArgs = "SERVICE_CLIENT_LAUNCH_PARAMETERS=`"$NewParams`""
+			Write-Host "Keeping custom properties: $(($OldCustom | ForEach-Object { [uri]::UnescapeDataString($_.Substring(2)) } | Where-Object { $_ }) -join ', ')" -ForegroundColor Cyan
+		} elseif ($OldCustom.Count -gt 0) {
+			Write-Warning 'Could not build launch parameters; custom properties may be reset to the MSI defaults.'
+		}
+	}
 	if ($InstalledVersion -and $MsiVersion) {
 		if ($InstalledVersion -gt $MsiVersion) {
 			Write-Host "The installed client ($InstalledVersion) is newer than the BinCache MSI ($MsiVersion). Not downgrading; update BinCache and `$InstallHash." -ForegroundColor Yellow
@@ -2646,7 +2685,7 @@ Function Update-ScreenConnect {
 			}
 			# Same ProductCode: a plain /i is a no-op maintenance run, so request a full repair
 			Write-Host 'Same version already installed. Repairing because -Force was given.' -ForegroundColor Yellow
-			$ExtraMsiArgs = 'REINSTALL=ALL REINSTALLMODE=vamus'
+			$ExtraMsiArgs = ("$ExtraMsiArgs REINSTALL=ALL REINSTALLMODE=vamus").Trim()
 		} else {
 			Write-Host "Upgrading ScreenConnect from $InstalledVersion to $MsiVersion." -ForegroundColor Yellow
 		}
@@ -2704,8 +2743,10 @@ Function Update-ScreenConnect {
 			return $null
 		}
 
-		$ExitCode = $null
-		$Result   = 'FAILED'
+		$ExitCode    = $null
+		$Result      = 'FAILED'
+		$BlockReason = $null
+		$StartTime   = Get-Date
 		Try {
 			Write-ScLog "=== ScreenConnect update started (worker PID $PID, expected version $ExpectedVersion) ===" 'Cyan'
 
@@ -2758,6 +2799,17 @@ Function Update-ScreenConnect {
 					Start-Sleep -Seconds 30
 				} else {
 					Write-ScLog "msiexec failed with $ExitCode. See $MsiLog" 'Red'
+					# Error 1920: the new service would not start. Usually security software
+					# blocking the new client executable; Sophos logs it as a PUA detection.
+					if ((Test-Path -LiteralPath $MsiLog) -and (Select-String -LiteralPath $MsiLog -Pattern 'Error 1920' -SimpleMatch -Quiet)) {
+						$BlockReason = 'new service failed to start (Error 1920)'
+						$AvEvent = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $StartTime } -ErrorAction SilentlyContinue |
+							Where-Object { $_.ProviderName -match 'Sophos' -and $_.Message -match 'ScreenConnect' } | Select-Object -First 1
+						if ($AvEvent) {
+							$BlockReason = 'blocked by ' + $AvEvent.ProviderName + ': ' + (($AvEvent.Message -replace '\s+', ' ').Trim())
+						}
+						Write-ScLog "Cause: $BlockReason" 'Red'
+					}
 					break
 				}
 			}
@@ -2788,9 +2840,12 @@ Function Update-ScreenConnect {
 			$ExitOk     = $ExitCode -in @(0, 3010, 1641)
 			$VersionOk  = (-not $ExpectedVersion) -or ("$NowVersion" -eq $ExpectedVersion)
 			if ($ExitOk -and ($State -eq 'Running') -and $VersionOk) { $Result = 'SUCCESS' }
-			$Color = if ($Result -eq 'SUCCESS') { 'Green' } else { 'Red' }
-			Write-ScLog "RESULT: $Result exit=$ExitCode service=$State version=$NowVersion" $Color
-			Set-Content -LiteralPath $StatusFile -Value ('{0} {1} exit={2} service={3} version={4}' -f (Get-Date -Format 's'), $Result, $ExitCode, $State, $NowVersion)
+			elseif ($BlockReason) { $Result = 'BLOCKED' }
+			$Color  = if ($Result -eq 'SUCCESS') { 'Green' } else { 'Red' }
+			$Status = '{0} {1} exit={2} service={3} version={4}' -f (Get-Date -Format 's'), $Result, $ExitCode, $State, $NowVersion
+			if ($BlockReason) { $Status += " reason=$BlockReason" }
+			Write-ScLog "RESULT: $($Status.Substring(20))" $Color
+			Set-Content -LiteralPath $StatusFile -Value $Status
 
 			if ($TaskName) {
 				Try {

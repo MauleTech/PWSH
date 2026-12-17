@@ -2638,6 +2638,25 @@ Function Update-ScreenConnect {
 	}
 	Write-Verbose "Service '$ServiceName' found: $([bool]$ExistingService). Installed version: $InstalledVersion"
 
+	# If an earlier run's worker is still running, it would absorb this request with its own
+	# arguments, so stop here. Task Scheduler COM API: no WMI needed, state 4 = running.
+	$Scheduler = $null
+	Try {
+		$Scheduler = New-Object -ComObject Schedule.Service
+		$Scheduler.Connect()
+		$RunningTask = $null
+		Try { $RunningTask = $Scheduler.GetFolder('\').GetTask($TaskName) } Catch { $RunningTask = $null }
+		if ($RunningTask -and $RunningTask.State -eq 4) {
+			Write-Host "A ScreenConnect update is already running (scheduled task '$TaskName'). Check $StatusFile when it finishes." -ForegroundColor Yellow
+			Set-Content -LiteralPath $StatusFile -Value ('{0} PENDING already running in scheduled task {1}' -f (Get-Date -Format 's'), $TaskName)
+			return
+		}
+	} Catch {
+		Write-Verbose "Could not query the Task Scheduler: $_"
+	} Finally {
+		if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+	}
+
 	# Download and verify the MSI
 	Try {
 		Write-Host 'Downloading the ScreenConnect client installer.' -ForegroundColor Cyan
@@ -2951,13 +2970,22 @@ Function Update-ScreenConnect {
 		Set-Content -LiteralPath $StatusFile -Value ('{0} PENDING handed off to scheduled task {1}' -f (Get-Date -Format 's'), $TaskName)
 		$TaskCommand = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 		$TaskArgs    = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
+		$Registered = $false
 		if (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue) {
-			$Action    = New-ScheduledTaskAction -Execute $TaskCommand -Argument $TaskArgs
-			$Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-			$Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-			$null = Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force -ErrorAction Stop
-			Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-		} else {
+			# The ScheduledTasks cmdlets go through WMI/CIM; if they fail, fall back to schtasks.exe
+			Try {
+				$Action    = New-ScheduledTaskAction -Execute $TaskCommand -Argument $TaskArgs -ErrorAction Stop
+				$Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
+				$Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ErrorAction Stop
+				$null = Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force -ErrorAction Stop
+				Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+				$Registered = $true
+			} Catch {
+				Write-Host "ScheduledTasks cmdlets failed ($_). Trying schtasks.exe." -ForegroundColor Yellow
+				$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
+			}
+		}
+		if (-not $Registered) {
 			# Pass the command line as one string so the \" escapes inside /TR reach schtasks intact
 			$TaskRun = "$TaskCommand $($TaskArgs -replace '"', '\"')"
 			if ($TaskRun.Length -gt 261) { throw "The schtasks /TR value is $($TaskRun.Length) characters; the limit is 261." }

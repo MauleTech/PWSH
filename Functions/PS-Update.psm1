@@ -2952,6 +2952,21 @@ Function Update-ScreenConnect {
 		return
 	}
 
+	# Delete the update task through the Task Scheduler COM API (no WMI, no native stderr to trip
+	# a caller's ErrorActionPreference). A task that does not exist is not an error here.
+	function Remove-ScUpdateTask {
+		$Scheduler = $null
+		Try {
+			$Scheduler = New-Object -ComObject Schedule.Service
+			$Scheduler.Connect()
+			$Scheduler.GetFolder('\').DeleteTask($TaskName, 0)
+		} Catch {
+			Write-Verbose "Could not delete task '$TaskName' (it may not exist): $_"
+		} Finally {
+			if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+		}
+	}
+
 	# Hand off to a one-time SYSTEM scheduled task so this ScreenConnect command can exit
 	Try {
 		$WorkerArgs.WaitForPid = $CommandRootPid
@@ -2972,7 +2987,7 @@ Function Update-ScreenConnect {
 		$TaskArgs    = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
 		$Registered = $false
 		if (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue) {
-			# The ScheduledTasks cmdlets go through WMI/CIM; if they fail, fall back to schtasks.exe
+			# The ScheduledTasks cmdlets go through WMI/CIM; if they fail, fall back to the COM API
 			Try {
 				$Action    = New-ScheduledTaskAction -Execute $TaskCommand -Argument $TaskArgs -ErrorAction Stop
 				$Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
@@ -2981,19 +2996,31 @@ Function Update-ScreenConnect {
 				Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 				$Registered = $true
 			} Catch {
-				Write-Host "ScheduledTasks cmdlets failed ($_). Trying schtasks.exe." -ForegroundColor Yellow
-				$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
+				Write-Host "ScheduledTasks cmdlets failed ($_). Trying the Task Scheduler COM API." -ForegroundColor Yellow
+				Remove-ScUpdateTask
 			}
 		}
 		if (-not $Registered) {
-			# Pass the command line as one string so the \" escapes inside /TR reach schtasks intact
-			$TaskRun = "$TaskCommand $($TaskArgs -replace '"', '\"')"
-			if ($TaskRun.Length -gt 261) { throw "The schtasks /TR value is $($TaskRun.Length) characters; the limit is 261." }
-			$CreateArgs = "/Create /TN `"$TaskName`" /TR `"$TaskRun`" /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F"
-			$Create = Start-Process -FilePath "$env:SystemRoot\System32\schtasks.exe" -ArgumentList $CreateArgs -Wait -PassThru -NoNewWindow
-			if ($Create.ExitCode -ne 0) { throw "schtasks /Create failed with exit code $($Create.ExitCode)" }
-			$null = & "$env:SystemRoot\System32\schtasks.exe" /Run /TN $TaskName 2>&1
-			if ($LASTEXITCODE -ne 0) { throw "schtasks /Run failed with exit code $LASTEXITCODE" }
+			# Task Scheduler COM API: no WMI needed, available on every supported Windows version, and
+			# sets the same battery and time-limit settings as the cmdlets. No trigger: run on demand.
+			$Scheduler = $null
+			Try {
+				$Scheduler = New-Object -ComObject Schedule.Service
+				$Scheduler.Connect()
+				$Definition = $Scheduler.NewTask(0)
+				$Definition.Settings.DisallowStartIfOnBatteries = $false
+				$Definition.Settings.StopIfGoingOnBatteries     = $false
+				$Definition.Settings.ExecutionTimeLimit         = 'PT1H'
+				$Definition.Principal.RunLevel                  = 1   # TASK_RUNLEVEL_HIGHEST
+				$ExecAction = $Definition.Actions.Create(0)           # TASK_ACTION_EXEC
+				$ExecAction.Path      = $TaskCommand
+				$ExecAction.Arguments = $TaskArgs
+				# 6 = TASK_CREATE_OR_UPDATE, 5 = TASK_LOGON_SERVICE_ACCOUNT
+				$ComTask = $Scheduler.GetFolder('\').RegisterTaskDefinition($TaskName, $Definition, 6, 'SYSTEM', $null, 5)
+				$null = $ComTask.Run($null)
+			} Finally {
+				if ($Scheduler) { $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($Scheduler) }
+			}
 		}
 		Write-Host "ScreenConnect update handed off to scheduled task '$TaskName'." -ForegroundColor Green
 		Write-Host 'This ScreenConnect session will disconnect briefly while the client is replaced.' -ForegroundColor Yellow
@@ -3002,12 +3029,8 @@ Function Update-ScreenConnect {
 		Write-Host "Could not create the update task: $_" -ForegroundColor Red
 		Write-Host 'Not running the install inline: from a ScreenConnect command it would deadlock and leave the client stopped.' -ForegroundColor Red
 		Set-Content -LiteralPath $StatusFile -Value ('{0} FAILED could not create scheduled task: {1}' -f (Get-Date -Format 's'), $_)
-		# Do not leave a half-created task behind; the schtasks fallback has a 23:59 trigger
-		Try {
-			Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
-		} Catch {
-			$null = & "$env:SystemRoot\System32\schtasks.exe" /Delete /TN $TaskName /F 2>&1
-		}
+		# Do not leave a half-created task behind
+		Remove-ScUpdateTask
 	}
 }
 

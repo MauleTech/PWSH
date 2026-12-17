@@ -2575,7 +2575,8 @@ Function Update-ScreenConnect {
 	.NOTES
 		MSI source:
 		https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi
-		When the BinCache MSI is updated after a server upgrade, update $InstallHash to match.
+		When the BinCache MSI is updated after a server upgrade, update $InstallHash here and in
+		Install-ScreenConnect (PS-Install.psm1), or fresh installs fail with a checksum mismatch.
 	#>
 	[CmdletBinding(DefaultParameterSetName = 'Auto')]
 	param(

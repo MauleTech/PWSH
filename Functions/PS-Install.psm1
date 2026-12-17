@@ -786,6 +786,7 @@ Function Install-ScreenConnect {
 	.NOTES
 		Downloads and installs the ScreenConnect client from:
 		https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi
+		When the BinCache MSI is updated, update $InstallHash here and in Update-ScreenConnect (PS-Update.psm1).
 	#>
 	[cmdletbinding()]
 	param(

@@ -1752,6 +1752,378 @@ Function Install-UmbrellaDnsCert {
 	}
 }
 
+Function Install-UnifiEndpoint {
+	<#
+	.SYNOPSIS
+		Installs or upgrades UniFi Endpoint for Windows, the app that UniFi Remote Desktop pairs with.
+	.DESCRIPTION
+		Finds the latest release of the UniFi Endpoint MSI, checks it against the SHA256 published by
+		Ubiquiti and its code signature, and installs it silently for all users. The MSI does not include
+		the .NET 10 Desktop Runtime or the Visual C++ runtime that the app needs, so those are installed
+		first from Microsoft if they are missing.
+
+		Upgrades keep the existing settings and do not trigger the MSI's Remote Desktop removal step.
+		Newer versions are never downgraded.
+
+		Installing the app does not give anyone remote control of the PC. Ubiquiti has no supported way to
+		approve a PC for a site in advance. Each PC is paired once with a one-use code from Site Manager,
+		and the steps are shown after the install. OrgDomain only controls which organization users sign in
+		to. It does not pair the PC.
+
+		Must run from an elevated 64-bit PowerShell session, either as an administrator or as SYSTEM from an
+		RMM. Supports -WhatIf, which does not need elevation.
+	.PARAMETER OrgDomain
+		The UniFi organization (Fabric) domain to pre-fill on the sign-in screen, e.g. example.ui.com
+	.PARAMETER EnforceOrgDomain
+		Locks sign-in to OrgDomain so users cannot change it. Requires OrgDomain. An existing lock is kept if
+		this is left out. Use -EnforceOrgDomain:$false to remove it.
+	.PARAMETER Launch
+		Opens UniFi Endpoint for the logged-on user after the install, ready for the pairing code.
+	.PARAMETER EnrollmentUrl
+		A one-time UniFi Remote install link generated in Site Manager for this PC. Must be an https link on
+		ui.com. It is used after UniFi Endpoint is installed.
+		UNTESTED: this follows reports from other admins, not Ubiquiti documentation. They report that a link
+		works once, expires after 15 minutes, and is tied to one PC. On a slow connection, install first
+		without a link, then run this again with a new link.
+	.PARAMETER AcceptUniFiTerms
+		Accepts Ubiquiti's Terms of Service on behalf of your organization when the EnrollmentUrl installer
+		asks. Without it, the person running this answers the prompt. Required with EnrollmentUrl when
+		nobody can answer, such as when running as SYSTEM.
+	.PARAMETER Force
+		Reinstalls UniFi Endpoint even if the latest version is already installed. Also use this to change
+		OrgDomain on a PC that is already up to date.
+	.EXAMPLE
+		Install-UnifiEndpoint
+		Installs or upgrades UniFi Endpoint, then shows how to pair the PC in Site Manager.
+	.EXAMPLE
+		Install-UnifiEndpoint -Launch
+		Installs UniFi Endpoint and opens it so a technician at the PC can enter the pairing code.
+	.EXAMPLE
+		Install-UnifiEndpoint -OrgDomain example.ui.com -EnforceOrgDomain
+		Installs UniFi Endpoint and only allows sign-in to example.ui.com.
+	.EXAMPLE
+		Install-UnifiEndpoint -EnrollmentUrl $Link -AcceptUniFiTerms
+		Installs UniFi Endpoint, then uses a Site Manager install link and accepts Ubiquiti's terms.
+	.OUTPUTS
+		PSCustomObject with Version, PreviousVersion, DotNetVersion, RebootRequired and Enrollment properties.
+		Enrollment is PairingRequired, NotChecked (the app was already installed, so it may be paired),
+		LinkSucceeded, LinkFailed, NotInstalled (the install was declined) or WhatIf.
+	.NOTES
+		Remote Desktop needs Site Manager 5.13.1 or newer with Early Access turned on, and is reported to
+		work only on Windows 11.
+		The MSI log is C:\Program Files\MauleTech\Logs\UniFiEndpoint-Install.log.
+	.LINK
+		https://help.ui.com/hc/en-us/articles/40084569486871-Deploying-UniFi-Endpoint-For-Windows-at-Scale
+	.LINK
+		https://blog.ui.com/article/introducing-unifi-remote
+	#>
+	[CmdletBinding(SupportsShouldProcess)]
+	Param(
+		# These values go on the msiexec command line, so only plain host names are allowed
+		[ValidatePattern('^(?=.{1,253}\z)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\z')]
+		[string]$OrgDomain,
+		[switch]$EnforceOrgDomain,
+		[switch]$Launch,
+		[uri]$EnrollmentUrl,
+		[switch]$AcceptUniFiTerms,
+		[switch]$Force
+	)
+
+	Function Test-TrustedUrl {
+		# True only for https URLs on one of the given domains or their subdomains
+		Param([uri]$Url, [string[]]$Domain)
+		If (-not $Url -or -not $Url.IsAbsoluteUri -or $Url.Scheme -ne 'https' -or -not $Url.IsDefaultPort -or $Url.UserInfo) { Return $false }
+		ForEach ($Name in $Domain) {
+			If ($Url.Host -eq $Name -or $Url.Host.EndsWith(".$Name", [StringComparison]::OrdinalIgnoreCase)) { Return $true }
+		}
+		Return $false
+	}
+
+	Function Assert-Signer {
+		# Stops unless the file has a valid signature from the expected organization
+		Param([string]$Path, [string]$Organization)
+		$Signature = Get-AuthenticodeSignature -FilePath $Path
+		$Subject = "$($Signature.SignerCertificate.Subject)"
+		If ($Signature.Status -ne 'Valid' -or $Subject -notmatch ('(^|, )O="?' + [regex]::Escape($Organization))) {
+			Remove-Item -Path $Path -Force -Confirm:$false -ErrorAction SilentlyContinue
+			Throw "$(Split-Path -Path $Path -Leaf) is not signed by $Organization (status: $($Signature.Status), signer: $Subject). The file was removed."
+		}
+		Write-Verbose "Signature verified: $Subject"
+	}
+
+	Function Get-LatestEndpointRelease {
+		$Product = 'uid-identity-standard-desktop-app-msi'
+		$Api = "https://fw-update.ui.com/api/v2/firmware-latest?filter=eq~~product~~$Product&filter=eq~~platform~~windows&filter=eq~~channel~~release"
+		$Release = (Invoke-RestMethod -Uri $Api -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop)._embedded.firmware |
+			Where-Object { $_.product -eq $Product -and $_.channel -eq 'release' } | Select-Object -First 1
+		If (-not $Release) { Throw 'Ubiquiti did not return a UniFi Endpoint release for Windows.' }
+		# Versions look like v4.1.3+341, and the MSI uses 4.1.3.341
+		If ("$($Release.version)" -notmatch '^v?(\d+\.\d+\.\d+)\+(\d+)$') { Throw "Unexpected UniFi Endpoint version format: $($Release.version)" }
+		$Version = [version]"$($Matches[1]).$($Matches[2])"
+		If ("$($Release.sha256_checksum)" -notmatch '^[0-9a-fA-F]{64}$') { Throw "Ubiquiti did not publish a SHA256 checksum for UniFi Endpoint $Version." }
+		$Url = [uri]$Release._links.data.href
+		If (-not (Test-TrustedUrl -Url $Url -Domain 'ui.com', 'ubnt.com')) { Throw "Unexpected UniFi Endpoint download location: $Url" }
+		[pscustomobject]@{ Version = $Version; Url = $Url; Sha256 = $Release.sha256_checksum }
+	}
+
+	Function Get-InstalledEndpoint {
+		# The upgrade code is the same for every version, unlike the display name and product code
+		$Installer = New-Object -ComObject WindowsInstaller.Installer
+		Try {
+			ForEach ($Code in @($Installer.RelatedProducts('{824BAD86-C56C-4D5F-9697-95BA4A8BE9F4}'))) {
+				$Entry = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$Code" -ErrorAction SilentlyContinue
+				$Parsed = $null
+				If ($Entry -and [version]::TryParse("$($Entry.DisplayVersion)", [ref]$Parsed)) {
+					[pscustomobject]@{ Version = $Parsed; ProductCode = $Code }
+				}
+			}
+		} Finally {
+			$null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Installer)
+		}
+	}
+
+	Function Get-DesktopRuntime {
+		# Reads the shared framework folder, because dotnet.exe is often not on PATH under SYSTEM
+		Param([string]$Architecture)
+		$Root = Join-Path -Path $env:ProgramFiles -ChildPath 'dotnet'
+		# On ARM64 Windows the x64 runtime lives in its own subfolder
+		If ($NativeArch -eq 'ARM64' -and $Architecture -eq 'x64') { $Root = Join-Path -Path $Root -ChildPath 'x64' }
+		Get-ChildItem -Path (Join-Path -Path $Root -ChildPath 'shared\Microsoft.WindowsDesktop.App') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+			$Parsed = $null
+			If ([version]::TryParse($_.Name, [ref]$Parsed) -and $Parsed.Major -eq 10) { $Parsed }
+		} | Sort-Object -Descending | Select-Object -First 1
+	}
+
+	Function Test-VCRuntime {
+		$Key = "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\$(If ($NativeArch -eq 'ARM64') { 'ARM64' } Else { 'X64' })"
+		$Entry = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+		# Libraries built with current compilers can crash on runtimes older than 14.40
+		Return ($Entry -and $Entry.Installed -eq 1 -and $Entry.Major -eq 14 -and $Entry.Minor -ge 40)
+	}
+
+	Function Invoke-Setup {
+		# Runs an installer, stops on failure, and returns $true if it needs a reboot
+		Param([string]$Name, [string]$FilePath, [string]$Arguments, [int[]]$AlsoOk = @(), [string]$LogPath)
+		$Process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru -ErrorAction Stop
+		$Code = $Process.ExitCode
+		If ($Code -in 3010, 1641) { Return $true }
+		If ($Code -eq 0 -or $Code -in $AlsoOk) { Return $false }
+		$Reason = Switch ($Code) {
+			1602 { 'the install was cancelled' }
+			1603 { 'fatal error during installation' }
+			1618 { 'another installation is in progress, try again when it finishes' }
+			1625 { 'blocked by system policy' }
+			Default { 'see the exit code' }
+		}
+		Throw "$Name failed with exit code $Code ($Reason).$(If ($LogPath) { " Log: $LogPath" })"
+	}
+
+	Function New-PrivateFolder {
+		# Installers run elevated from here, so only Administrators and SYSTEM may write to it
+		Param([string]$Path)
+		If (Test-Path -Path $Path) { Return }
+		$null = New-Item -Path $Path -ItemType Directory -Confirm:$false -ErrorAction Stop
+		$null = & "$env:SystemRoot\System32\icacls.exe" $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+		If ($LASTEXITCODE -ne 0) { Throw "Could not restrict access to $Path (icacls exit code $LASTEXITCODE)." }
+	}
+
+	Function Get-MsiProductCode {
+		Param([string]$Path)
+		$Installer = New-Object -ComObject WindowsInstaller.Installer
+		$Database = $View = $Record = $null
+		Try {
+			$Database = $Installer.OpenDatabase($Path, 0)
+			$View = $Database.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductCode'")
+			$null = $View.Execute()
+			$Record = $View.Fetch()
+			[string]$Record.StringData(1)
+		} Finally {
+			# Release the file so msiexec can open it
+			ForEach ($Com in $Record, $View, $Database, $Installer) {
+				If ($Com) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Com) }
+			}
+		}
+	}
+
+	# ---- Checks ----
+	$Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+	$IsAdmin = ([Security.Principal.WindowsPrincipal]$Identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+	If (-not $IsAdmin -and -not $WhatIfPreference) { Throw 'Run this from an elevated PowerShell session.' }
+	# Some RMM agents launch 32-bit PowerShell, which sees the 32-bit registry and Program Files (x86)
+	If (-not [Environment]::Is64BitOperatingSystem) { Throw 'UniFi Endpoint needs 64-bit Windows.' }
+	If (-not [Environment]::Is64BitProcess) {
+		Throw "Run this from 64-bit PowerShell. From a 32-bit host, use $env:SystemRoot\sysnative\WindowsPowerShell\v1.0\powershell.exe"
+	}
+	If ($EnforceOrgDomain -and -not $OrgDomain) { Throw 'EnforceOrgDomain needs OrgDomain.' }
+	If ($EnrollmentUrl) {
+		# Check everything before the install, because the link only works once. Never print the link.
+		If (-not (Test-TrustedUrl -Url $EnrollmentUrl -Domain 'ui.com')) { Throw 'EnrollmentUrl must be an https link on ui.com, copied from Site Manager.' }
+		$Unattended = $Identity.IsSystem -or -not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or
+			@([Environment]::GetCommandLineArgs() -match '^[-/]noni').Count -gt 0
+		If ($Unattended -and -not $AcceptUniFiTerms) {
+			Throw "Nobody can answer the Terms of Service prompt in this session. If your organization accepts Ubiquiti's terms, add -AcceptUniFiTerms."
+		}
+	} ElseIf ($AcceptUniFiTerms) {
+		Write-Warning 'AcceptUniFiTerms only applies with EnrollmentUrl and was ignored.'
+	}
+
+	$OS = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+	If ($OS.InstallationType -ne 'Client' -or [int]$OS.CurrentBuildNumber -lt 22000) {
+		Write-Warning "UniFi Remote Desktop is reported to work only on Windows 11. This is $($OS.ProductName). UniFi Endpoint may install, but remote control may not work."
+	}
+
+	$DownloadFolder = Join-Path -Path $env:TEMP -ChildPath ('UniFiEndpoint_' + [guid]::NewGuid().ToString('N'))
+	# Not under C:\IT, because standard users can write there and msiexec writes this log elevated
+	$LogFolder = Join-Path -Path $env:ProgramFiles -ChildPath 'MauleTech\Logs'
+	$MsiLog = Join-Path -Path $LogFolder -ChildPath 'UniFiEndpoint-Install.log'
+	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+	# $env:PROCESSOR_ARCHITECTURE reports AMD64 inside x64 emulation on ARM64, so read the native value
+	$NativeArch = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE).PROCESSOR_ARCHITECTURE
+	$RebootRequired = $false
+
+	# ---- Versions ----
+	$MinVersion = [version]'4.1.2'
+	$Latest = Get-LatestEndpointRelease
+	If ($Latest.Version -lt $MinVersion) { Throw "The latest UniFi Endpoint release ($($Latest.Version)) does not support Remote Desktop, which needs $MinVersion or newer." }
+	$Installed = Get-InstalledEndpoint | Sort-Object -Property Version -Descending | Select-Object -First 1
+	$PreviousVersion = If ($Installed) { $Installed.Version } Else { $null }
+	Write-Host "Latest UniFi Endpoint: $($Latest.Version). Installed: $(If ($PreviousVersion) { $PreviousVersion } Else { 'none' })" -ForegroundColor Cyan
+	$NeedsInstall = -not $PreviousVersion -or $PreviousVersion -lt $Latest.Version -or ($Force -and $PreviousVersion -eq $Latest.Version)
+
+	Try {
+		# ---- Prerequisites ----
+		# On ARM64 the app is native but its services are x64, so both runtimes are needed
+		$Architectures = If ($NativeArch -eq 'ARM64') { 'arm64', 'x64' } Else { , 'x64' }
+		$DotNet = $null
+		ForEach ($Architecture in $Architectures) {
+			If (Get-DesktopRuntime -Architecture $Architecture) { Continue }
+			If (-not $PSCmdlet.ShouldProcess(".NET 10 Desktop Runtime ($Architecture)", 'Download from Microsoft and install')) { Continue }
+			If (-not $DotNet) {
+				$Channel = Invoke-RestMethod -Uri 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json' -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+				$DotNet = $Channel.releases | Where-Object { $_.windowsdesktop.version -eq $Channel.'latest-runtime' } | Select-Object -First 1
+			}
+			$File = $DotNet.windowsdesktop.files | Where-Object { $_.name -eq "windowsdesktop-runtime-win-$Architecture.exe" } | Select-Object -First 1
+			If (-not $File -or "$($File.hash)" -notmatch '^[0-9a-fA-F]{128}$' -or -not (Test-TrustedUrl -Url $File.url -Domain 'microsoft.com')) {
+				Throw "Could not find a verified .NET 10 Desktop Runtime download for $Architecture."
+			}
+			Write-Host "Installing .NET Desktop Runtime $($DotNet.windowsdesktop.version) ($Architecture)" -ForegroundColor Cyan
+			New-PrivateFolder -Path $DownloadFolder
+			$Setup = (Get-FileDownload -URL $File.url -SaveToFolder $DownloadFolder -Checksum $File.hash)[-1]
+			Assert-Signer -Path $Setup -Organization 'Microsoft Corporation'
+			# 1638 = a newer version is already installed
+			If (Invoke-Setup -Name '.NET Desktop Runtime' -FilePath $Setup -Arguments '/install /quiet /norestart' -AlsoOk 1638) { $RebootRequired = $true }
+			If (-not (Get-DesktopRuntime -Architecture $Architecture)) { Throw "The .NET 10 Desktop Runtime ($Architecture) was not found after the install." }
+		}
+
+		If (-not (Test-VCRuntime) -and $PSCmdlet.ShouldProcess('Visual C++ runtime', 'Download from Microsoft and install')) {
+			Write-Host 'Installing the Visual C++ runtime' -ForegroundColor Cyan
+			# Microsoft publishes no checksum for this link, so the signature is the check. The ARM64 package also installs the x64 files.
+			$VCName = "vc_redist.$(If ($NativeArch -eq 'ARM64') { 'arm64' } Else { 'x64' }).exe"
+			New-PrivateFolder -Path $DownloadFolder
+			$Setup = (Get-FileDownload -URL "https://aka.ms/vs/17/release/$VCName" -SaveToFolder $DownloadFolder -FileName $VCName)[-1]
+			Assert-Signer -Path $Setup -Organization 'Microsoft Corporation'
+			If (Invoke-Setup -Name 'Visual C++ runtime' -FilePath $Setup -Arguments '/install /quiet /norestart' -AlsoOk 1638) { $RebootRequired = $true }
+		}
+
+		# ---- UniFi Endpoint ----
+		If (-not $NeedsInstall) {
+			Write-Host "UniFi Endpoint $PreviousVersion is already up to date." -ForegroundColor Green
+			If ($OrgDomain) { Write-Warning 'OrgDomain was not applied because nothing was installed. Add -Force to change it.' }
+			If ($Launch) { Write-Warning 'Launch only applies when UniFi Endpoint is installed or upgraded. Open it from the Start menu.' }
+		} ElseIf ($PSCmdlet.ShouldProcess("UniFi Endpoint $($Latest.Version)", 'Download from Ubiquiti and install')) {
+			New-PrivateFolder -Path $DownloadFolder
+			$Msi = (Get-FileDownload -URL $Latest.Url -SaveToFolder $DownloadFolder -FileName "UniFi-Endpoint-$($Latest.Version).msi" -Checksum $Latest.Sha256)[-1]
+			Assert-Signer -Path $Msi -Organization 'UBIQUITI INC.'
+
+			$null = New-Item -Path $LogFolder -ItemType Directory -Force -Confirm:$false
+			$MsiArguments = "/i `"$Msi`" /quiet /norestart /l*v `"$MsiLog`""
+			If ($OrgDomain) { $MsiArguments += " ORG_DOMAIN=$OrgDomain" }
+			# Left out unless asked for, so the MSI keeps an existing lock
+			If ($PSBoundParameters.ContainsKey('EnforceOrgDomain')) { $MsiArguments += " ENFORCE_CONFIG_ORG_DOMAIN=$([int][bool]$EnforceOrgDomain)" }
+			If ($Launch) { $MsiArguments += ' LAUNCH_AFTER_INSTALL=1' }
+			# msiexec does nothing useful for a product that is already installed unless told to reinstall it
+			If ($Installed -and $Installed.ProductCode -eq (Get-MsiProductCode -Path $Msi)) { $MsiArguments += ' REINSTALL=ALL REINSTALLMODE=vomus' }
+
+			Write-Host "Installing UniFi Endpoint $($Latest.Version)" -ForegroundColor Cyan
+			If (Invoke-Setup -Name 'UniFi Endpoint' -FilePath "$env:SystemRoot\System32\msiexec.exe" -Arguments $MsiArguments -LogPath $MsiLog) { $RebootRequired = $true }
+			$Installed = Get-InstalledEndpoint | Sort-Object -Property Version -Descending | Select-Object -First 1
+			If (-not $Installed -or $Installed.Version -lt $Latest.Version) { Throw "UniFi Endpoint $($Latest.Version) was not found after the install. Log: $MsiLog" }
+			Write-Host "UniFi Endpoint $($Installed.Version) is installed." -ForegroundColor Green
+		}
+	} Finally {
+		If (Test-Path -Path $DownloadFolder) { Remove-Item -Path $DownloadFolder -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue }
+	}
+
+	# ---- Remote Desktop enrollment ----
+	If ($WhatIfPreference) {
+		$Enrollment = 'WhatIf'
+		If ($EnrollmentUrl) { $null = $PSCmdlet.ShouldProcess('UniFi Remote Desktop', 'Enroll this PC with the Site Manager install link') }
+	} ElseIf (-not $Installed) {
+		$Enrollment = 'NotInstalled'
+		Write-Host 'UniFi Endpoint was not installed, so there is nothing to pair.' -ForegroundColor Yellow
+	} ElseIf ($EnrollmentUrl -and $PSCmdlet.ShouldProcess('UniFi Remote Desktop', 'Enroll this PC with the Site Manager install link')) {
+		Write-Host 'Enrolling this PC with the Site Manager install link' -ForegroundColor Cyan
+		# The script is fixed and the link travels in an environment variable, so the link cannot inject code and
+		# does not show up in process command lines. -EncodedCommand is avoided because it writes CLIXML to
+		# captured output, such as RMM logs. Exit code 90 = the link could not be downloaded.
+		$ChildCommand = @'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$Link = $env:UNIFI_ENROLLMENT_URL
+Remove-Item -Path Env:\UNIFI_ENROLLMENT_URL, Env:\UNIFI_ENROLLMENT_SCRIPT
+Try { $Script = Invoke-RestMethod -Uri $Link -UseBasicParsing -ErrorAction Stop } Catch { Write-Host "Could not use the install link: $($_.Exception.Message)"; Exit 90 }
+Remove-Variable -Name Link
+Invoke-Expression $Script
+'@
+		$ChildArguments = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'Invoke-Expression $env:UNIFI_ENROLLMENT_SCRIPT'
+		$PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+		Try {
+			$env:UNIFI_ENROLLMENT_URL = $EnrollmentUrl.AbsoluteUri
+			$env:UNIFI_ENROLLMENT_SCRIPT = $ChildCommand
+			If ($AcceptUniFiTerms) {
+				'Y' | & $PowerShellExe @ChildArguments | Out-Host
+			} Else {
+				& $PowerShellExe @ChildArguments | Out-Host
+			}
+			$EnrollExit = $LASTEXITCODE
+		} Finally {
+			Remove-Item -Path Env:\UNIFI_ENROLLMENT_URL, Env:\UNIFI_ENROLLMENT_SCRIPT -Confirm:$false -ErrorAction SilentlyContinue
+		}
+		If ($EnrollExit -eq 0) {
+			$Enrollment = 'LinkSucceeded'
+			Write-Host 'The install link finished. Check that the PC shows as online in Site Manager > Clients.' -ForegroundColor Green
+		} Else {
+			$Enrollment = 'LinkFailed'
+			$Hint = Switch ($EnrollExit) {
+				7 { 'The terms were probably not accepted.' }
+				90 { 'The link was probably already used or expired.' }
+				Default { 'See the output above.' }
+			}
+			Write-Host "UniFi Endpoint is installed, but the install link failed with exit code $EnrollExit. $Hint Generate a new link and try again, or use a pairing code." -ForegroundColor Red
+		}
+	} Else {
+		$Enrollment = If ($PreviousVersion) { 'NotChecked' } Else { 'PairingRequired' }
+	}
+
+	If ($Enrollment -in 'PairingRequired', 'NotChecked', 'LinkFailed') {
+		Write-Host "`nTo allow remote control of this PC$(If ($Enrollment -eq 'NotChecked') { ', if it is not paired yet' }):" -ForegroundColor Yellow
+		Write-Host '  1. In Site Manager (unifi.ui.com), open Clients, select this PC and click UniFi Remote Desktop to get a pairing code.'
+		Write-Host '     If the option is missing, turn on Early Access in your UI account and in Site Manager.'
+		Write-Host '  2. On this PC, open UniFi Endpoint, enter the code and turn on Remote Desktop.'
+		Write-Host '     Do this at the PC itself. Pairing is reported to fail from an RDP session.'
+	}
+	If ($RebootRequired) { Write-Host 'Restart this PC to finish the install.' -ForegroundColor Yellow }
+
+	$Runtime = Get-DesktopRuntime -Architecture $Architectures[0]
+	[pscustomobject]@{
+		Version         = If ($Installed) { $Installed.Version } Else { $null }
+		PreviousVersion = $PreviousVersion
+		DotNetVersion   = $Runtime
+		RebootRequired  = $RebootRequired
+		Enrollment      = $Enrollment
+	}
+}
+
 Function Install-WindowsMcpPrereqs {
 	<#
 	.SYNOPSIS

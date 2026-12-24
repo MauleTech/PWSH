@@ -315,6 +315,183 @@ function Remove-ClaudeCodeUserInstall {
 	return $AllRemoved
 }
 
+function Remove-CommandHistory {
+	<#
+	.SYNOPSIS
+		Removes recent or matching commands from PowerShell and PSReadLine history.
+	.DESCRIPTION
+		Removes commands from the session history (Get-History), the PSReadLine up-arrow
+		history, and the saved PSReadLine history file. Any command that mentions
+		Remove-CommandHistory is removed too, so the search text does not stay in the file.
+		The command that is currently running is still added to Get-History after it ends;
+		that copy is in memory only and is gone when the window closes.
+
+		This is not a forensic wipe. Transcripts, script block logs (event ID 4104), EDR or
+		RMM logs, other open PowerShell windows and disk remnants can still hold the text.
+		If a real password or key was typed, rotate it.
+	.PARAMETER Last
+		Number of most recent commands to remove, not counting this one. Default is 1.
+	.PARAMETER Pattern
+		Removes every command containing this text. Literal and case-insensitive, not a
+		wildcard or regex. Also cleans other hosts' history files (such as VS Code) that are
+		in the same folder.
+	.EXAMPLE
+		Remove-CommandHistory
+		Removes the previous command.
+	.EXAMPLE
+		Remove-CommandHistory -Last 3 -WhatIf
+		Shows the last three commands that would be removed, without removing them.
+	.EXAMPLE
+		Remove-CommandHistory -Pattern "P@ssw0rd"
+		Removes every command containing that text.
+	#>
+	[CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Last')]
+	param(
+		[Parameter(ParameterSetName = 'Last', Position = 0)]
+		[ValidateRange(1, 10000)]
+		[int]$Last = 1,
+
+		[Parameter(ParameterSetName = 'Pattern', Mandatory = $true)]
+		[ValidateNotNullOrEmpty()]
+		[string]$Pattern
+	)
+
+	$Self = 'Remove-CommandHistory'
+	$ByPattern = $PSCmdlet.ParameterSetName -eq 'Pattern'
+	$Targets = @()
+
+	# Returns the positions in $Commands that should be removed
+	function Find-HistoryIndex {
+		param([string[]]$Commands)
+		$Pending = [System.Collections.ArrayList]@($Targets)
+		for ($i = $Commands.Count - 1; $i -ge 0; $i--) {
+			$Text = $Commands[$i] -replace "`r", ''
+			if ($Text.IndexOf($Self, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+				$i
+			} elseif ($ByPattern) {
+				if ($Text.IndexOf($Pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $i }
+			} else {
+				# Each target removes only its most recent occurrence
+				$Match = $Pending.IndexOf($Text)
+				if ($Match -ge 0) {
+					$Pending.RemoveAt($Match)
+					$i
+				}
+			}
+		}
+	}
+
+	# A history file stores a multi-line command as lines ending in a backtick
+	function Read-HistoryEntry {
+		param([string]$Path)
+		$Buffer = New-Object System.Collections.ArrayList
+		foreach ($Line in [System.IO.File]::ReadAllLines($Path)) {
+			if ($Line.EndsWith('`')) {
+				[void]$Buffer.Add($Line.Substring(0, $Line.Length - 1))
+			} else {
+				[void]$Buffer.Add($Line)
+				$Buffer -join "`n"
+				$Buffer.Clear()
+			}
+		}
+		if ($Buffer.Count) { $Buffer -join "`n" }
+	}
+
+	# Returns $Items without the positions listed in $Index
+	function Select-HistorySurvivor {
+		param([string[]]$Items, [int[]]$Index)
+		$Skip = New-Object 'System.Collections.Generic.HashSet[int]'
+		foreach ($i in $Index) { [void]$Skip.Add($i) }
+		for ($i = 0; $i -lt $Items.Count; $i++) {
+			if (-not $Skip.Contains($i)) { $Items[$i] }
+		}
+	}
+
+	$HistoryPath = $null
+	$MemoryItems = @()
+	if (Get-Module -Name PSReadLine) {
+		$HistoryPath = (Get-PSReadLineOption).HistorySavePath
+		try {
+			$MemoryItems = @([Microsoft.PowerShell.PSConsoleReadLine]::GetHistoryItems() | ForEach-Object { $_.CommandLine })
+		} catch {
+			Write-Warning "Unable to read the PSReadLine in-memory history: $($_.Exception.Message)"
+		}
+	} else {
+		Write-Warning "PSReadLine is not loaded. Its history file is only cleaned if found in the default location."
+		if ($env:APPDATA) {
+			$HistoryPath = Join-Path $env:APPDATA "Microsoft\Windows\PowerShell\PSReadLine\$($Host.Name)_history.txt"
+		}
+	}
+
+	if (-not $ByPattern) {
+		# Pick the commands from this window first, so other windows sharing the file are not hit
+		$Source = $MemoryItems
+		if (-not $Source.Count -and $HistoryPath -and (Test-Path -LiteralPath $HistoryPath)) {
+			$Source = @(Read-HistoryEntry -Path $HistoryPath)
+		}
+		if (-not $Source.Count) { $Source = @(Get-History | ForEach-Object { $_.CommandLine }) }
+		$Targets = @($Source | ForEach-Object { $_ -replace "`r", '' } |
+				Where-Object { $_.IndexOf($Self, [StringComparison]::OrdinalIgnoreCase) -lt 0 } |
+				Select-Object -Last $Last)
+		if ($WhatIfPreference) { $Targets | ForEach-Object { Write-Host "Would remove: $_" -ForegroundColor Yellow } }
+	}
+
+	# Saved history files
+	$Files = @($HistoryPath)
+	if ($ByPattern -and $HistoryPath) {
+		$Files += (Get-ChildItem -LiteralPath (Split-Path -Path $HistoryPath -Parent) -Filter '*_history.txt' -File -ErrorAction SilentlyContinue).FullName
+	}
+	$Files = @($Files | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)
+
+	# Snapshot the files before touching memory, because rebuilding memory appends to the history file
+	$Rewrites = @()
+	$MemoryDrop = @(Find-HistoryIndex -Commands $MemoryItems)
+	$RebuildMemory = $MemoryDrop.Count -and $PSCmdlet.ShouldProcess('PSReadLine in-memory history', "Remove $($MemoryDrop.Count) command(s)")
+	foreach ($File in $Files) {
+		try {
+			$Entries = @(Read-HistoryEntry -Path $File)
+			$FileDrop = @(Find-HistoryIndex -Commands $Entries)
+			# The active file must be rewritten after a rebuild even if it holds no match
+			$Restore = $RebuildMemory -and $File -eq $HistoryPath
+			if ($FileDrop.Count -and -not $PSCmdlet.ShouldProcess($File, "Remove $($FileDrop.Count) command(s)")) { $FileDrop = @() }
+			if (-not $FileDrop.Count -and -not $Restore) { continue }
+			$Lines = [string[]]@(Select-HistorySurvivor -Items $Entries -Index $FileDrop |
+					ForEach-Object { $_ -replace "`n", "``$([Environment]::NewLine)" })
+			$Rewrites += [PSCustomObject]@{ Path = $File; Lines = $Lines; Removed = $FileDrop.Count }
+		} catch {
+			Write-Host "Failed to read ${File}: $($_.Exception.Message)" -ForegroundColor Red
+			# Without a snapshot of the active file, a rebuild would leave duplicate entries in it
+			if ($File -eq $HistoryPath) { $RebuildMemory = $false }
+		}
+	}
+
+	# PSReadLine up-arrow history can only be cleared and rebuilt
+	if ($RebuildMemory) {
+		[Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory()
+		foreach ($Item in (Select-HistorySurvivor -Items $MemoryItems -Index $MemoryDrop)) {
+			[Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($Item)
+		}
+		Write-Host "Removed $($MemoryDrop.Count) command(s) from PSReadLine memory" -ForegroundColor Green
+	}
+
+	foreach ($Rewrite in $Rewrites) {
+		try {
+			[System.IO.File]::WriteAllLines($Rewrite.Path, $Rewrite.Lines, (New-Object System.Text.UTF8Encoding($false)))
+			if ($Rewrite.Removed) { Write-Host "Removed $($Rewrite.Removed) command(s) from $($Rewrite.Path)" -ForegroundColor Green }
+		} catch {
+			Write-Host "Failed to clean $($Rewrite.Path): $($_.Exception.Message)" -ForegroundColor Red
+		}
+	}
+
+	# Session history
+	$Session = @(Get-History)
+	$SessionDrop = @(Find-HistoryIndex -Commands @($Session | ForEach-Object { $_.CommandLine }))
+	if ($SessionDrop.Count -and $PSCmdlet.ShouldProcess('session history', "Remove $($SessionDrop.Count) command(s)")) {
+		Clear-History -Id $Session[$SessionDrop].Id
+		Write-Host "Removed $($SessionDrop.Count) command(s) from session history" -ForegroundColor Green
+	}
+}
+
 Function Remove-DirectoryTree {
 	<#
 	.SYNOPSIS

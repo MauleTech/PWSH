@@ -2593,7 +2593,7 @@ Function Update-ScreenConnect {
 	$InstanceId  = 'f07df9e5f6734da4'
 	$ServiceName = "ScreenConnect Client ($InstanceId)"
 	$InstallURL  = 'https://github.com/MauleTech/BinCache/raw/refs/heads/main/ScreenConnect.ClientSetup%20(MauleTech).msi'
-	$InstallHash = 'E4B9B332772BE2799EF131A655F7BED59E8C708D3895D096CEF06548529E882D'
+	$InstallHash = '8378BF3F1DD9728B24ACDADEB8B73D3E6A3DE393C0ACC29EA8503F8283C83D2A'
 	# The worker script and MSI run as SYSTEM, so they live in an admin-only folder. C:\IT is
 	# writable by Authenticated Users, which would let any user swap the MSI or script first.
 	$WorkFolder  = Join-Path $env:ProgramFiles 'MauleTech\ScreenConnect'

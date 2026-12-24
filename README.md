@@ -206,6 +206,7 @@ Enable-SSL #Enables SSL Permanently
   Install-UmbrellaDns
   Install-UmbrellaDNSasJob
   Install-UmbrellaDnsCert
+  Install-UnifiEndpoint
   Install-WindowsMcpPrereqs
   Install-WinGet
   Install-WinGetApps
